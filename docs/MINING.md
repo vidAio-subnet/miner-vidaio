@@ -26,7 +26,8 @@ This guide is the full rulebook. The quickstart is the root [README.md](../READM
   [frame interpolation](#frame-interpolation-track-interpolation),
   [streaming compression](#streaming-compression-track-compression-streaming-scoring),
   [faithful upscaling](#faithful-upscaling-track-upscaling-faithful-scoring),
-  [generative upscaling](#generative-upscaling-track-upscaling-generative-scoring)
+  [generative upscaling](#generative-upscaling-track-upscaling-generative-scoring),
+  [dubbing](#dubbing-track-dubbing)
 - [Speed](#speed)
 - [Licences](#licences) and the [licence rulings so far](#licence-rulings-so-far)
 - [Result rules](#result-rules)
@@ -293,9 +294,10 @@ delete the enrolled commit before then.
 | generative upscaling | `generative_upscaling_example/` |
 | object removal | `removal_example/` |
 | frame interpolation | `interpolation_example/` |
+| dubbing | `dubbing_example/` |
 
-`removal_example/`, `interpolation_example/`, `streaming_example/` and
-`upscaling_example/` carry a `test_local.py` self-test that needs no Docker. The header
+`removal_example/`, `interpolation_example/`, `streaming_example/`,
+`upscaling_example/` and `dubbing_example/` carry a `test_local.py` self-test that needs no Docker. The header
 of `cpu_compression/run.sh` states the full run contract; you can run it
 locally against any folder of sha256-named clips before you enroll. Before you pin a
 commit, `python scripts/competition_precheck.py <repo> --commit <sha>` checks the exact
@@ -702,11 +704,142 @@ the score differ.
   skeleton (PyTorch on CUDA, raw-frame pipes, a weight-free stub where your model goes)
   that builds within the limits; it scores near the floor by design.
 
+### Dubbing (track `dubbing`)
+
+The contract above is unchanged (same `run.sh`, same sandbox and limits, the same way of
+entering); only the items and the score differ. An entry voices a given script in another
+language: it does not translate or rewrite.
+- *Input:* each item is ONE uncompressed tar archive (named by its sha256, no extension;
+  `tar -xf` opens it) with `script.json`, `mix.wav` (the clip's full sound), the original
+  dialogue without music and effects (`dialogue.wav`, or one `dialogue.<speaker>.wav` per
+  speaker; the script's `dialogue` key says which) and, when the item has a picture,
+  `video.mp4`. The script gives the target `language`, the `source_language` and the
+  `lines`: each with its `speaker`, its `start` and `end` in seconds from the start of
+  the clip, the `text` to say (already fitted to the slot) and the original's words
+  (`source`). A line marked `nonverbal` is a wordless sound (a laugh, a scream) and has no
+  text.
+- *Output:* one sound file per item under the same name: a **voice-only track as long as
+  the clip**, speech alone, with no music and no effects, in one of these forms and no
+  other: **WAV at 48 kHz holding 16-bit or 24-bit PCM or 32-bit float samples, or FLAC at
+  48 kHz with 16 or 24 bits; one or two channels.** These are the forms whose samples are
+  the same numbers on every validator. Any other container, a lossy codec (MP3, AAC,
+  Opus, Vorbis), another sample rate, more channels or another sample size scores the
+  item zero (`VOICE_TRACK_FORMAT`): nothing is converted or resampled for you.
+- *How your file is read:* before anything is measured it is turned into one canonical
+  track (mono, 48 kHz, 32-bit float). The form is read from the file's own header. A WAV
+  file's samples are taken as stored (integers over their full scale); a FLAC file is
+  decoded losslessly by the validator's pinned ffmpeg. Time is counted in samples, from
+  the first one on: silence before the first line has to be written as silence. Samples
+  are clipped to the range -1 to 1 (a float file may hold more; it is measured as full
+  scale), and a stereo track is measured as the average of its two channels. A sample
+  that is not a finite number (NaN, infinity) fails the item. A track longer than the
+  clip plus 30 seconds (or twice the clip, for clips over 30 seconds) is not measured at
+  all.
+- *Score:* every line of the script is measured on its own, in the window of its time
+  slot: whether speech is found there and where it starts and ends; what a speech
+  recogniser reads, against the script's text, and whether it takes the speech for the
+  target language; how much the voice resembles the line's own original speaker, and how
+  much more than the other speakers of the clip; a predicted listening quality, clipping,
+  and how pitch, vocal effort and brightness sit against the actor's line; and how much
+  of the actor's own recording is in the track (returning the original dialogue, as it
+  is or processed, is not a dub). **The item's own original is the yardstick**: the
+  original actors' recording of the same line is measured the same way, and a line the
+  original could be measured on counts for every entry. If your track has nothing to
+  measure there (silence, or half a second of speech where the actor speaks for three),
+  the line fails; it is never left out. **Say every line fully**: on a line where less
+  than about a second of speech is found, the voice and the language cannot be read, and
+  that fails wherever the actor's own line has a reading. A line whose words are the same
+  in both languages (a name, "OK") is left out of every aspect for everybody. The limits
+  themselves are per competition: the manifest's `dubbing.rules` groups them into
+  aspects, a line passes an aspect when every limit of it holds, and an item's score is
+  the geometric mean of the aspects' pass rates. A limit is a fixed number, or one
+  written against the original's value on the same line; either may state the range in
+  which the original's own value is believed (`original_min`, `original_max`), and on a
+  line where the original's value lies outside it that limit is left out, for everybody.
+  An aspect the rules mark as a gate (for example: the words were said, in the target
+  language) is a condition for the line: a line that fails it fails every aspect. The
+  code is `vidaio/scoring/dubbing_formula.py`, `vidaio/scoring/dubbing_audio.py` and
+  `vidaio/scoring_worker/dubbing_pipeline.py`; the measurement tool is
+  `vidaio/scoring/dubbing_measure/`.
+- *The whole track:* its length against the clip's, and speech outside every line of the
+  script, each have a limit in the manifest's rules. Past either the item scores zero.
+- *Wordless lines:* when the manifest's `dubbing.keep_original_nonverbal` is true (the
+  default), the validator keeps the actor's own sound on those lines in the finished
+  mix. Stay silent there; a sound of your own on a wordless line counts against you
+  where the rules say so.
+- *An item scores zero* when no file is written under its name, and with these reasons
+  in its score packet: `VOICE_TRACK_FORMAT` (not one of the forms above, with the reason),
+  `VOICE_TRACK_UNDECODABLE` (a FLAC file the validator's decoder fails on, twice, while
+  it decodes the item's own dialogue), `VOICE_TRACK_EMPTY` (no samples),
+  `VOICE_TRACK_TOO_LONG`, `VOICE_TRACK_NOT_FINITE`, `VOICE_TRACK_UNMEASURABLE`
+  (the measurement fails on the track, twice, on a validator that measures the item's
+  own original without trouble), `DUB_LENGTH_MISMATCH` and `DUB_SPEECH_OUTSIDE_LINES`
+  (the two limits on the whole track).
+- *Speed counts* when the manifest's `result_rules` carry a speed term
+  ([Speed](#speed)), per second of clip: `spf` = total seconds / `speed_clip_seconds`,
+  the lengths of the hidden clips added up.
+- *The podium: people listen.* The automatic score above sets the floors and picks the
+  finalists; the order among the finalists comes from a blind listening round. The
+  manifest's `dubbing.listening` block states how many finalists there are and the
+  aspects the listeners score.
+  A competition may be run without a listening round: its manifest then has no
+  `dubbing.listening` block, and the places follow the automatic score under the
+  [result rules](#result-rules), as on every other track.
+  - **Finalists** are the top entries by automatic score that clear
+    `result_rules.podium_min_score`, at most one per miner. Of several entries with one
+    coldkey, the one the result keeps (the lowest uid) is the one that can be a finalist.
+    Everybody else is ranked below the finalists by the automatic score.
+  - **What is heard** is the finished mix the validator makes from your voice track and
+    the clip's music and effects, by one recipe for everybody. It is heard on every
+    hidden item, unless the manifest's `dubbing.listening.items_per_language` is set:
+    then on that many items of each target language, drawn (every item of a language
+    that has no more). The draw takes, in each language, the items with the lowest
+    `sha256(seed || item_commitment)`, and the seed is the hash of the first chain block
+    whose timestamp is at or after the manifest's `end_time` less its `window_hours`.
+    That instant is in the manifest before you enter and comes after entries close, so
+    nobody knows which items are heard while an entry can change, nobody (the
+    validator included) can choose the block, and anyone can check it on the chain.
+    Your automatic score still comes from every item.
+  - **Blind.** Each listener hears the finalists of an item under letters (A, B, C) in a
+    shuffle of their own. The shuffle is committed to before anything is heard and can be
+    checked once the result is out. Beside them the listener is given the clip's own
+    original, named as the reference: it is no entry and gets no score, and it is what
+    your voices and your fit to the scene are heard against.
+  - **Each listener scores** every finalist on every item and every aspect, from 1 to 5.
+    Only the order inside one listener's ballot counts, not the numbers themselves. An
+    item's value for an entry is the median over the listeners, and an entry's listening
+    score is the mean over the items.
+  - **A listener with a single missing score does not count at all.** With fewer than
+    `min_listeners` counting listeners (never fewer than 3), or no votes, the automatic
+    order among the finalists stands.
+  - **What is fixed and what is published.** The plan (finalists, items, listeners, and
+    a digest of every mix) is fixed before any mix is heard. The plan and the votes are
+    published with the result, so anyone can recompute the podium.
+- *Licences:* **permissive only**, as for generative upscaling. Everything that makes your
+  track, model **code and weights**, must be Apache-2.0, MIT or BSD licensed.
+  - **Not eligible:** non-commercial, conditional, community, academic-only and
+    unlicensed models. Two examples are XTTS-v2 (Coqui Public Model License,
+    non-commercial) and IndexTTS (the bilibili model licence). Kokoro (Apache-2.0)
+    qualifies.
+  - **Required as on every model-based track:** `LICENSE` and `LICENSES.md` at your
+    repository's root, every download pinned by content, and the training-data rule
+    ([Licences](#licences)).
+  - **Content:** make your track from the item you are given, that is its script and its
+    own dialogue as the voice to match. As on every track, shipping recordings in the
+    image to look an answer up is not a solution.
+- *Limits:* the [sandbox limits](#sandbox-and-limits) apply as on every track: the
+  manifest's `sandbox_resources` (CPU, memory, `batch_timeout_seconds` for one `run.sh`
+  call of up to `evaluation_batch_size.max` items), one GPU of the type in `allowed_gpus`,
+  no network at run time, and the output caps.
+- *Start from* `examples/competition_contenders/dubbing_example/`: a complete CPU entry
+  that implements the contract (it writes silence, so it scores zero) with a local
+  self-test.
+
 ## Speed
 
 *Speed counts* when the manifest's `result_rules` carry a speed term (all four
-`speed_*` fields; frame interpolation, faithful and generative upscaling and streaming
-compression). Every `run.sh` call is timed by the
+`speed_*` fields; frame interpolation, faithful and generative upscaling, streaming
+compression and dubbing). Every `run.sh` call is timed by the
 validator's runner, from start to exit, on the single pinned GPU type and the anchored
 CPU/RAM envelope (`allowed_gpus` has one entry), and the times are added over all your
 batches. A batch your solution fails (non-zero exit, timeout, unsafe output) counts its
@@ -716,7 +849,8 @@ attempt counts too, up to the time of the run that completed, so bringing your o
 Sandbox down never buys a faster run. Model loading inside `run.sh` counts too. With
 `spf` = total seconds / `speed_inserted_frames` (the inserted frames over the hidden set
 for frame interpolation; the output frames over the whole hidden set for upscaling and
-streaming compression):
+streaming compression; dubbing divides by `speed_clip_seconds` instead, see
+[its section](#dubbing-track-dubbing)):
 `speed_score = clamp(log(speed_slow_spf / spf) / log(speed_slow_spf / speed_fast_spf), 0, 1)`
 is 1 at or under `speed_fast_spf` (for example 1/30 s per inserted frame: real time for
 30 to 60 fps) and 0 at or over `speed_slow_spf`, and every 2x speed-up is worth the same.
@@ -728,8 +862,9 @@ auditor re-derives the score from them.
 ## Licences
 
 These rules apply to frame interpolation, streaming compression and faithful upscaling;
-generative upscaling applies them with its own stricter licence list (see
-[its section](#generative-upscaling-track-upscaling-generative-scoring)). For any
+generative upscaling and dubbing apply them with their own stricter licence list (see
+[generative upscaling](#generative-upscaling-track-upscaling-generative-scoring) and
+[dubbing](#dubbing-track-dubbing)). For any
 competition, `list` shows whether `LICENSE` and `LICENSES.md` are required.
 
 - *Licences: commercial use only.* The winning solution runs on the VidAIO website, so

@@ -114,6 +114,7 @@ and the Discord announcement give the schedule, and the current address if it ev
 | generative upscaling | `generative_upscaling_example/` |
 | object removal | `removal_example/` |
 | frame interpolation | `interpolation_example/` |
+| dubbing | `dubbing_example/` |
 
 The input, output, score and content rules of each track are in
 [Tracks](docs/MINING.md#tracks).
