@@ -18,8 +18,9 @@ builds with Docker locally but not in the sandbox is caught before the deadline:
 With ``--commercial`` (frame interpolation) it also requires ``LICENSE`` and
 ``LICENSES.md`` and flags downloads in ``RUN`` steps that are not pinned by content
 (a sha256 check in the same step, a 40-hex commit, a Hugging Face revision): what is
-reviewed must be what is built. It reads the Dockerfile only, not the scripts a ``RUN``
-step calls.
+reviewed must be what is built. It also flags credentials (tokens, logins, passwords),
+because everything a build downloads must be open to anyone. It reads the Dockerfile only,
+not the scripts a ``RUN`` step calls.
 
 With ``--commit`` the check runs on exactly that commit (``git archive``), which is what
 the evaluator fetches; without it, the working tree is checked. Exit status 0 = no
@@ -128,6 +129,30 @@ def _pip_requirements(command: str) -> list[str]:
     return found
 
 
+#: Signs that a build step needs an account: what it downloads is then not open to anyone.
+#: The text that matched is never printed, it may be the secret itself.
+_CREDENTIALS = (
+    (re.compile(r"\b(?:hf_|gh[pousr]_|github_pat_|glpat-)[A-Za-z0-9_-]{16,}"), "an access token"),
+    (
+        re.compile(
+            r"\b(?:HF_TOKEN|HUGGING_FACE_HUB_TOKEN|HUGGINGFACE_TOKEN|HUGGINGFACEHUB_API_TOKEN|"
+            r"GITHUB_TOKEN|GH_TOKEN|GITLAB_TOKEN|CIVITAI_TOKEN|CIVITAI_API_TOKEN)\b"
+        ),
+        "a token variable",
+    ),
+    (re.compile(r"\bauthorization\s*:", re.IGNORECASE), "an Authorization header"),
+    (re.compile(r"\b(?:huggingface-cli|hf)\s+(?:auth\s+)?login\b"), "a Hugging Face login"),
+    (re.compile(r"(?:^|\s)--(?:token|password|http-password)\b"), "a token or password option"),
+    (re.compile(r"\b(?:use_auth_token|token)\s*=\s*['\"]"), "a token argument"),
+    (re.compile(r"://[^/\s:@'\"]+:[^/\s@'\"]+@"), "a login inside a URL"),
+)
+
+
+def _shown(url: str) -> str:
+    """A URL as it may be printed: without the login somebody put in it."""
+    return re.sub(r"://[^/\s@]+@", "://***@", url)
+
+
 def check_downloads(text: str) -> tuple[list[str], list[str]]:
     """Commercial competitions: every file a RUN step downloads must be pinned by
     content, so the image that is built is the one that was reviewed."""
@@ -135,6 +160,12 @@ def check_downloads(text: str) -> tuple[list[str], list[str]]:
     notes: list[str] = []
     stages: set[str] = set()
     for line, word, rest in _instructions(text):
+        found = [what for pattern, what in _CREDENTIALS if pattern.search(rest)]
+        if found:
+            problems.append(
+                f"line {line}: uses {found[0]}; everything a build downloads must be open to "
+                "anyone, without an account or a token"
+            )
         if word == "FROM":
             tokens = [tok for tok in rest.split() if not tok.startswith("--")]
             ref = tokens[0] if tokens else ""
@@ -152,7 +183,7 @@ def check_downloads(text: str) -> tuple[list[str], list[str]]:
         url = _URL.search(rest)
         if re.search(r"\b(?:wget|curl|aria2c)\b", rest) and url and not checked:
             problems.append(
-                f"line {line}: downloads {url.group(0)!r} without checking its sha256 in "
+                f"line {line}: downloads {_shown(url.group(0))!r} without checking its sha256 in "
                 "the same RUN step"
             )
         if re.search(r"\bgdown\b", rest) and not checked:
@@ -187,7 +218,7 @@ def check_downloads(text: str) -> tuple[list[str], list[str]]:
             if requirement.startswith("git+") or "://" in requirement:
                 if not re.search(r"@[0-9a-f]{40}\b", requirement) and not checked:
                     problems.append(
-                        f"line {line}: pip requirement {requirement!r} is not pinned to a "
+                        f"line {line}: pip requirement {_shown(requirement)!r} is not pinned to a "
                         "40-hex commit (...@<commit>) or a hash"
                     )
             elif not checked and "==" not in requirement and not requirement.startswith(

@@ -688,6 +688,14 @@ def _bit_depth_from_pix_fmt(pix_fmt: str) -> int:
 # --- ffmpeg libvmaf ------------------------------------------------------------------
 
 
+#: Frame n of the candidate is compared with frame n of the reference. Left to the
+#: timestamps, the same 59.94 fps video read as 19001/317 on one side (Matroska) and
+#: 60000/1001 on the other (MP4) is paired with a neighbouring frame now and then.
+PAIR_BY_FRAME_NUMBER = (
+    "[0:v:0]settb=1/1000,setpts=N*40[cand];[1:v:0]settb=1/1000,setpts=N*40[ref];[cand][ref]"
+)
+
+
 class FfmpegVmafBackend:
     """VmafBackend over the ffmpeg libvmaf filter, pinned to one explicit model.
 
@@ -763,7 +771,7 @@ class FfmpegVmafBackend:
     def _argv(self, reference: str, candidate: str, log_path: str) -> list[str]:
         # libvmaf input order: first (main) = distorted candidate, second = reference.
         graph = (
-            "[0:v:0][1:v:0]libvmaf="
+            f"{PAIR_BY_FRAME_NUMBER}libvmaf="
             f"model={_escape_filter_option(self.model)}"
             f":log_fmt=json:log_path={_escape_filter_option(log_path)}"
             ":n_threads=1:n_subsample=1:pool=mean"

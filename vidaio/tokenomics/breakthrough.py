@@ -8,6 +8,7 @@ CPU float drift therefore cannot select a different side of the crown boundary.
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -38,6 +39,8 @@ class PayoutPolicy:
     split: tuple[float, ...]
     redistribute_empty_places: bool
     no_qualifier_closes_window: bool
+    #: Only ever set by a competition's anchored rules; there is no protocol default.
+    share_tied_places: bool = False
 
 
 def effective_payout_policy(
@@ -62,19 +65,63 @@ def effective_payout_policy(
     return PayoutPolicy(
         competition_share=share, split=split[:MAX_PODIUM_PLACES],
         redistribute_empty_places=redistribute, no_qualifier_closes_window=closes,
+        share_tied_places=rules is not None and rules.share_tied_places is True,
     )
 
 
-def place_shares(split: tuple[float, ...], filled: int, redistribute: bool) -> tuple[float, ...]:
-    """Fractions of the competition pot for ``filled`` paid places (Decimal-exact)."""
+def _place_decimals(
+    split: tuple[float, ...], filled: int, redistribute: bool
+) -> list[Decimal]:
     if filled <= 0:
-        return ()
+        return []
     head = [Decimal(str(x)) for x in split[:filled]]
     if redistribute:
         total = sum(head)
         if total > 0:
             head = [x / total for x in head]
-    return tuple(float(x) for x in head)
+    return head
+
+
+def place_shares(split: tuple[float, ...], filled: int, redistribute: bool) -> tuple[float, ...]:
+    """Fractions of the competition pot for ``filled`` paid places (Decimal-exact)."""
+    return tuple(float(x) for x in _place_decimals(split, filled, redistribute))
+
+
+def tied(a: ContenderResult, b: ContenderResult) -> bool:
+    """Exactly the same committed score, and no listening round placed either of them
+    (listeners give every place once, so a placed contender never ties)."""
+    return a.listening_place is None and b.listening_place is None and a.score == b.score
+
+
+def paid_places(
+    policy: PayoutPolicy, qualified: Sequence[ContenderResult]
+) -> tuple[tuple[str, ...], tuple[float, ...]]:
+    """The paid hotkeys in result order and each one's fraction of the pot.
+
+    Every place pays its own share, unless the anchored rules share ties: contenders
+    with exactly the same score then hold their places together and each gets the sum of
+    those places' shares divided by their number. The next contender takes the place
+    after all of them. A tie that starts on a paid place and runs past the last one pays
+    everybody in it, so more hotkeys than places can be named; the pot stays the same.
+    """
+    shares = _place_decimals(
+        policy.split, min(len(qualified), len(policy.split)), policy.redistribute_empty_places
+    )
+    if not policy.share_tied_places:
+        paid = qualified[: len(shares)]
+        return tuple(c.hotkey for c in paid), tuple(float(x) for x in shares)
+    hotkeys: list[str] = []
+    paid_shares: list[float] = []
+    first = 0
+    while first < len(shares):
+        end = first + 1
+        while end < len(qualified) and tied(qualified[first], qualified[end]):
+            end += 1
+        each = sum(shares[first:end], Decimal(0)) / (end - first)
+        hotkeys.extend(c.hotkey for c in qualified[first:end])
+        paid_shares.extend([float(each)] * (end - first))
+        first = end
+    return tuple(hotkeys), tuple(paid_shares)
 
 
 def contender_margin(
@@ -297,14 +344,14 @@ def resolve_reward_window(
         else EmissionState.PODIUM
     )
     policy = effective_payout_policy(config, result.rules, kind)
-    paid = tuple(c.hotkey for c in podium_contenders(result)[: len(policy.split)])
+    paid, shares = paid_places(policy, podium_contenders(result))
     return RewardWindowState(
         kind=kind,
         starts_at=result.applied_at,
         ends_at=result.applied_at + timedelta(hours=config.result_window_hours),
         podium_hotkeys=paid,
         competition_share=policy.competition_share,
-        place_shares=place_shares(policy.split, len(paid), policy.redistribute_empty_places),
+        place_shares=shares,
         winner_hotkey=best.hotkey,
         winner_uid=best.uid,
         winner_score=best.score,
@@ -366,12 +413,12 @@ def upgrade_legacy_window(
             "legacy reward window winner differs from the winner of its source result"
         )
     policy = effective_payout_policy(config, source.rules, state.kind)
-    paid = tuple(c.hotkey for c in podium_contenders(source)[: len(policy.split)])
+    paid, shares = paid_places(policy, podium_contenders(source))
     return replace(
         state,
         podium_hotkeys=paid,
         competition_share=policy.competition_share,
-        place_shares=place_shares(policy.split, len(paid), policy.redistribute_empty_places),
+        place_shares=shares,
     )
 
 

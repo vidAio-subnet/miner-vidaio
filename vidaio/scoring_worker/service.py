@@ -101,12 +101,15 @@ from prometheus_client import CollectorRegistry, Counter, Histogram
 from vidaio.audit.canonical import canonical_json_bytes, sha256_hex
 from vidaio.core import log_fields, section
 from vidaio.scoring.interpolation_formula import INTERPOLATION_FRAME_FACTOR
+from vidaio.scoring.sealed_mix import SEALED_MIX_FORMULA, SealedMix, derive_mix
 from vidaio.scoring.streaming import (
     StreamingRules,
     score_streaming,
+    score_streaming_sealed,
     streaming_target_kbps,
     streaming_violations,
 )
+from vidaio.scoring_worker.sealed_mix_backend import FfmpegSealedMixBackend, SealedMixBackend
 from vidaio.scoring_worker.streaming_backend import (
     FfprobeStreamingBackend,
     StreamingMeasurementError,
@@ -256,6 +259,10 @@ _TRACKS = (TRACK_COMPRESSION, TRACK_UPSCALING, TRACK_REMOVAL, TRACK_INTERPOLATIO
 # v4: tone/grayscale/chroma gates moved to the canonical miner-input basis too.
 SCORING_PIPELINE_VERSION = 4
 
+#: Scratch for the one frame log of a sealed quality mix, in ordinary VMAF-log shares: it
+#: holds two models' features and the other measures for every frame.
+SEALED_MIX_LOG_RUNS = 5
+
 #: Same name the service logger uses (BaseService: ``get_logger(self.name)``),
 #: for the module-level paths (app factory, executor threads) that log without a
 #: service instance in hand.
@@ -297,6 +304,9 @@ class ScoringBackends:
     #: Streaming compression packet measurement (vidaio/scoring_worker/streaming_backend.py),
     #: used for compression requests with ``params["scoring"] == "streaming"``; None = 501.
     streaming: StreamingPacketBackend | None = None
+    #: Per-frame measures of a sealed quality mix (vidaio/scoring_worker/sealed_mix_backend.py),
+    #: used when a streaming request also carries ``params["quality_mix"]``; None = 501.
+    sealed_mix: SealedMixBackend | None = None
     #: Dubbing: the measurement tool and the voice-track decoder
     #: (vidaio/scoring_worker/dubbing_pipeline.py); None = track not configured (501).
     #: Its runtime has a commitment of its own and is in neither ``versions`` nor
@@ -425,6 +435,9 @@ def real_backends(
         upscaling_faithful=upscaling_faithful_backend,
         upscaling_generative=upscaling_generative_backend,
         streaming=FfprobeStreamingBackend(config.ffprobe_path, timeout=config.subprocess_timeout),
+        sealed_mix=FfmpegSealedMixBackend(
+            config.ffmpeg_path, timeout=config.sealed_mix_timeout, lpips_loader=removal_backend.lpips_net
+        ),
         canonicalizer=CanonicalizeExecutor(
             config.ffmpeg_path, timeout=config.subprocess_timeout
         ),
@@ -727,6 +740,7 @@ def _score_in_dir(
             reference=ref_info,
             candidate=cand_info,
             model_delta_input=delta_input_info,
+            extra_log_runs=SEALED_MIX_LOG_RUNS if request.params.get("quality_mix") is not None else 0,
         )
         # A stream that does not state its colour matrix/range is read as the
         # canonical BT.709/tv (untagged_color_fill), never converted from BT.601.
@@ -1202,6 +1216,23 @@ def _score_in_dir(
     streaming = request.track == TRACK_COMPRESSION and str(params.get("scoring", "")) == "streaming"
     streaming_measurement = None
     streaming_target: float | None = None
+    sealed_mix: SealedMix | None = None
+    quality_seed = str(params.get("quality_seed", ""))
+    if params.get("quality_mix") is not None:
+        if not streaming or params["quality_mix"] != SEALED_MIX_FORMULA:
+            raise ScoreRejected(
+                422,
+                {
+                    "error": "quality_mix_unsupported",
+                    "detail": f"this worker scores {SEALED_MIX_FORMULA!r} on streaming compression only",
+                },
+            )
+        if backends.sealed_mix is None:
+            raise NotConfiguredError("sealed quality mix backend is not configured")
+        try:
+            sealed_mix = derive_mix(quality_seed)
+        except ValueError as exc:
+            raise ScoreRejected(422, {"error": "quality_seed_invalid", "detail": str(exc)}) from exc
     if streaming:
         if backends.streaming is None:
             raise NotConfiguredError("streaming packet backend is not configured")
@@ -1304,13 +1335,34 @@ def _score_in_dir(
         metrics["psnr_uv_input"] = chroma.psnr_uv_input
         metrics["chroma_residual"] = chroma.residual
         metrics["source_proximity_basis"] = "pristine_minus_miner_input"
-    if streaming and vmaf_scored is not None and streaming_measurement is not None:
-        breakdown = score_streaming(
-            vmaf=vmaf_scored,
-            measurement=streaming_measurement,
-            target_kbps=streaming_target,
-            config=scoring_config,
-        )
+    if sealed_mix is not None:
+        # Published on every packet of the competition, also one that a gate zeroed: the
+        # auditor opens the manifest's commitment with it before it recomputes anything.
+        metrics["quality_mix"] = sealed_mix.formula
+        metrics["quality_seed"] = quality_seed
+    # a sealed mix is measured only on an output that passed every gate (the rest score 0)
+    measurable = sealed_mix is None or passed
+    if streaming and measurable and vmaf_scored is not None and streaming_measurement is not None:
+        if sealed_mix is None:
+            breakdown = score_streaming(
+                vmaf=vmaf_scored,
+                measurement=streaming_measurement,
+                target_kbps=streaming_target,
+                config=scoring_config,
+            )
+        else:
+            with use_metric_log_limit(None if log_run_cap is None else SEALED_MIX_LOG_RUNS * log_run_cap):
+                frames_read = backends.sealed_mix.measure(  # type: ignore[union-attr]
+                    canon_ref, canon_cand, mix=sealed_mix
+                )
+            breakdown = score_streaming_sealed(
+                frames=frames_read,
+                quality_seed=quality_seed,
+                measurement=streaming_measurement,
+                target_kbps=streaming_target,
+            )
+            for name, part in breakdown.components.items():
+                metrics[f"mix_{name}"] = part.raw
         metrics.update(
             {
                 "stream_target_kbps": streaming_target,
@@ -1640,6 +1692,7 @@ def _reserve_expansion(
     reference: MediaInfo,
     candidate: MediaInfo,
     model_delta_input: MediaInfo,
+    extra_log_runs: int = 0,
 ) -> tuple[int, int, int, int]:
     """Reserve the scratch canonicalization + metric logs will need.
 
@@ -1664,6 +1717,8 @@ def _reserve_expansion(
     input_cap = projected_canonical_bytes("miner_input", model_delta_input)
     # quality vs pristine (1), plus both model-delta runs vs miner input (2).
     vmaf_runs = 1 if backends.vmaf_secondary is None else 3
+    # a sealed quality mix writes one more, wider log
+    vmaf_runs += extra_log_runs
     frames = max(
         projected_frame_count(reference),
         projected_frame_count(candidate),

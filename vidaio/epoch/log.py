@@ -655,6 +655,8 @@ class CompetitionRulesInput(BaseModel):
     podium_split: tuple[float, ...] | None = None
     redistribute_empty_places: bool | None = None
     no_qualifier_closes_window: bool | None = None
+    # Shared ties (compression with a sealed quality mix, 2027-01). Same omission rule.
+    share_tied_places: bool | None = None
     # Speed term (frame interpolation). Same omission rule: absent from canonical
     # bytes unless the anchored manifest carries it.
     speed_weight: float | None = Field(default=None, gt=0, le=1, allow_inf_nan=False)
@@ -716,6 +718,7 @@ class CompetitionRulesInput(BaseModel):
         "podium_split",
         "redistribute_empty_places",
         "no_qualifier_closes_window",
+        "share_tied_places",
     )
 
     def _canonical_obj(self) -> dict[str, Any]:
@@ -1574,6 +1577,7 @@ _RULES_POLICY_FIELDS = (
     "podium_split",
     "redistribute_empty_places",
     "no_qualifier_closes_window",
+    "share_tied_places",
 )
 
 
@@ -1667,6 +1671,7 @@ def _competition_from_obj(value: dict[str, Any] | None) -> CompetitionResult | N
                 ),
                 redistribute_empty_places=value["rules"].get("redistribute_empty_places"),
                 no_qualifier_closes_window=value["rules"].get("no_qualifier_closes_window"),
+                share_tied_places=value["rules"].get("share_tied_places"),
             )
         ),
     )
@@ -1830,10 +1835,10 @@ class EpochLog(BaseModel):
     #: cross-subsidising an empty/below-floor pool.  It is also the sole recipient in a
     #: genuinely empty epoch and is always exempt from measurement-evidence coverage.
     burn_uid: int | None = None
-    #: Tokenomics v4: the licensing-treasury hotkey whose zero-score carrier row this
-    #: epoch pays by policy (half of a gap, 0.5 % of a window). Auditors bind it to their
-    #: own tokenomics config. Omitted from canonical bytes when absent, so earlier logs
-    #: keep their bytes.
+    #: Tokenomics v4 and v5: the licensing-treasury hotkey whose zero-score carrier row this
+    #: epoch pays by policy (0.5 % of a window; of a gap, half under v4 and 0.5 % under
+    #: v5). Auditors bind it to their own tokenomics config. Omitted from canonical bytes
+    #: when absent, so earlier logs keep their bytes.
     treasury_hotkey: str | None = None
     #: v17 (owner D-025): the inference payout floor the finalizer APPLIED —
     #: ``tokenomics.payout_min_alpha_stake``, alpha on the hotkey at ``close_block``.

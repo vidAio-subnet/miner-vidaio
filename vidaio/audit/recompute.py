@@ -139,6 +139,17 @@ DEFAULT_TOLERANCES: Mapping[str, float] = MappingProxyType(
         "interp_hold_lpips_vgg": 1e-5,
         "interp_blend_lpips_vgg": 1e-5,
         "interp_kept_change": 1e-6,
+        # Sealed quality mix: the clip means of libvmaf's per-frame values, whose last
+        # decimals differ between CPU instruction sets (MS-SSIM's are stretched by its
+        # decibel scale), an integer-exact PSNR and LPIPS on the canonical CPU torch policy.
+        # Last-decimal allowances: final_score's own, below, still bounds what they add up to.
+        "mix_vmaf_v1": 0.05,
+        "mix_vmaf_neg": 0.05,
+        "mix_ms_ssim": 0.05,
+        "mix_color": 1e-3,
+        "mix_psnr_hvs": 1e-3,
+        "mix_temporal": 1e-6,
+        "mix_lpips": 1e-5,
         # Dubbing has no entry here: its flat metrics compare exactly, and its measured
         # values are in the breakdown, compared by their own check
         # (dubbing_lines_recompute) under the tolerances the manifest states, which are

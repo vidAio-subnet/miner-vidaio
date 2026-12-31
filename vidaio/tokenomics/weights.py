@@ -20,8 +20,10 @@ _LAUNCH_TRACK_WEIGHTS = {"compression": 0.8, "upscaling": 0.2}
 # emissions, an idle subnet burns. Per-competition rules may override the pot and
 # the split for THEIR window; these pins keep the protocol defaults from drifting
 # through configuration.
-# Exactly three emission profiles are valid; anything in between is configuration drift.
-#   v4 (mainnet from 2026-10): v3, but a gap with no active result pays 50 % to the
+# Exactly four emission profiles are valid; anything in between is configuration drift.
+#   v5 (mainnet from 2027-01): v4, but a gap with no active result burns 99.5 % and keeps
+#       only the 0.5 % that a window already keeps for the licensing treasury.
+#   v4 (mainnet 2026-10 .. 2027-01): v3, but a gap with no active result pays 50 % to the
 #       licensing treasury (50 % burns) and an active window keeps 0.5 % for it.
 #   v3 (mainnet from 2026-09-27): inference earns nothing, a result pays 100 %.
 #   v2 (launch, 2026-09-04 .. 09-27): 80/20 idle, 60/40 podium, 10/90 crown, 70/20/10.
@@ -59,7 +61,14 @@ _V4_PROFILE = {
     "idle_treasury_share": 0.5,
     "window_treasury_share": 0.005,
 }
-EMISSION_PROFILES = {"v4": _V4_PROFILE, "v3": _V3_PROFILE, "v2": _V2_PROFILE}
+_V5_PROFILE = {
+    **_V4_PROFILE,
+    "idle_burn_share": 0.995,
+    "idle_treasury_share": 0.005,
+}
+EMISSION_PROFILES = {"v5": _V5_PROFILE, "v4": _V4_PROFILE, "v3": _V3_PROFILE, "v2": _V2_PROFILE}
+#: Profiles whose results pay for two weeks (336 h); every other one pays for 168 h.
+TWO_WEEK_PROFILES = frozenset({"v4", "v5"})
 _LAUNCH_BREAKTHROUGH_MARGIN_FLOOR = 0.05
 
 
@@ -108,7 +117,8 @@ def ensure_locked_levers(config: TokenomicsConfig) -> None:
             "emission shares/splits must match exactly one supported profile "
             "(v3: inference 0, result pays 100 %, 90/4/3/2/1 and 50/24/13/8/5, "
             "redistribute, close-on-no-qualifier; v4: v3 with the 50 % gap / 0.5 % "
-            "window licensing-treasury shares; or the v2 launch profile)"
+            "window licensing-treasury shares; v5: v4 with a 0.5 % gap share; or the v2 "
+            "launch profile)"
         )
     if config.breakthrough_margin_floor != _LAUNCH_BREAKTHROUGH_MARGIN_FLOOR:
         raise ValueError("breakthrough_margin_floor must stay 0.05 for launch")

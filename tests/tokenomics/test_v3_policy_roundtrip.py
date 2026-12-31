@@ -44,6 +44,43 @@ def test_rules_input_mirrors_the_manifest_and_omits_absent_policy_fields() -> No
     assert set(plain) == {"crown_margin", "crown_min_score", "podium_min_margin", "podium_min_score"}
 
 
+def test_shared_ties_travel_from_the_manifest_to_every_later_epoch() -> None:
+    """Seven entries tied for first: the rule is anchored, committed, folded, stored and paid."""
+    from vidaio.competition.economic_result import _competition_rules
+    from vidaio.epoch.log import _competition_from_obj, _competition_obj
+    from vidaio.tokenomics import MinerSnapshot, build_weight_vector
+
+    manifest = ResultRules(crown_margin=0.05, crown_min_score=0.8, podium_min_score=0.7, share_tied_places=True)
+    committed = CompetitionRulesInput(**manifest.model_dump())
+    assert committed.model_dump() == manifest.model_dump()  # what the auditor compares
+    assert committed._canonical_obj()["share_tied_places"] is True
+    assert "share_tied_places" not in CompetitionRulesInput(crown_margin=0.05)._canonical_obj()
+
+    class _Input:
+        rules = committed
+
+    rules = _competition_rules(_Input())
+    assert rules is not None and rules.share_tied_places is True
+    result = CompetitionResult(
+        competition_id="c", track="compression", cycle=1, applied_at=T0,
+        contenders=tuple(ContenderResult(f"h{u}", u, 0.9) for u in range(1, 8)),
+        baseline_score=None, baseline_version=None, baseline_artifact_digest=None, rules=rules,
+    )
+    assert _competition_from_obj(json.loads(json.dumps(_competition_obj(result)))) == result
+    config = TokenomicsConfig(competition_emissions_enabled=True)
+    state = resolve_reward_window(config, RewardWindowState(), result)
+    assert state.podium_hotkeys == tuple(f"h{u}" for u in range(1, 8))
+    back = _reward_window_from_obj(json.loads(json.dumps(_reward_window_obj(state, schema_version=18))))
+    assert back == state
+    miners = [
+        MinerSnapshot(uid=u, hotkey=f"h{u}", coldkey=f"ck{u}", ip=f"10.0.0.{u}", track="compression", accumulate_score=0.0)
+        for u in range(1, 9)
+    ]
+    vector = build_weight_vector(config, miners, burn_uid=0, reward_state=back, now=T0 + timedelta(hours=1))
+    assert [vector[u] for u in range(1, 8)] == pytest.approx([1 / 7] * 7) and vector[8] == 0.0
+    assert len({vector[u] for u in range(1, 8)}) == 1  # exactly equal, not almost
+
+
 def test_window_policy_roundtrips_through_the_epoch_log_and_pays_from_the_window() -> None:
     config = TokenomicsConfig(competition_emissions_enabled=True)
     rules = CompetitionRules(crown_margin=0.05, crown_min_score=0.95, podium_min_score=0.86, podium_competition_share=0.75,

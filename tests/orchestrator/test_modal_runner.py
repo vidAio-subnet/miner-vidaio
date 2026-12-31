@@ -1113,7 +1113,7 @@ class _FakeImageBuildError(Exception):
         self.image_id = image_id
 
 
-def _failing_build_runtime(log_lines: list[str] | None):
+def _failing_build_runtime(log_lines: list[str] | None, message: str | None = None):
     """A ModalSdkRuntime whose image build fails like Modal's (no log text in the
     exception, only the failed image id), with ``image.logs.fetch`` as in the SDK."""
     observed: dict[str, object] = {}
@@ -1137,7 +1137,8 @@ def _failing_build_runtime(log_lines: list[str] | None):
 
         def build(self, app):
             raise _FakeImageBuildError(
-                "Image build for im-abc123 failed.\nView the build logs:\n"
+                message
+                or "Image build for im-abc123 failed.\nView the build logs:\n"
                 "  modal image logs im-abc123",
                 "im-abc123",
             )
@@ -1190,6 +1191,65 @@ def test_failed_image_build_without_a_log_api_keeps_modals_message(tmp_path: Pat
     with pytest.raises(_ModalContenderImageBuildError, match="im-abc123") as caught:
         runtime.build_contender_image(tmp_path, tmp_path / "Dockerfile")
     assert "build log (last" not in str(caught.value)
+
+
+_SHUT_DOWN = (
+    "Image build for im-abc123 terminated due to external shut-down. Please try again."
+)
+
+
+def test_a_build_modal_shut_down_itself_is_not_the_entrys_fault(tmp_path: Path) -> None:
+    """Seen in production 2026-12-17: the App had died, and every build on it ended
+    in seconds with this message and a one-line log. It was recorded against the
+    entries; it must be ours."""
+    from vidaio.competition.runners.modal_runner import (
+        _ModalBuildInterruptedError,
+        _ModalContenderImageBuildError,
+        is_interrupted_build_error,
+    )
+
+    runtime, _ = _failing_build_runtime(["Building image im-abc123\n"], _SHUT_DOWN)
+    with pytest.raises(_ModalBuildInterruptedError) as caught:
+        runtime.build_contender_image(tmp_path, tmp_path / "Dockerfile")
+    assert not isinstance(caught.value, _ModalContenderImageBuildError)
+    assert "external shut-down" in str(caught.value)
+    assert is_interrupted_build_error(
+        Exception("Image build for im-abc123 terminated due to external shut-down "
+                  "with the exception:\nboom")
+    )
+    # only the SDK's own fixed prefix counts, never text a Dockerfile could plant
+    for text in (
+        "Image build for im-abc123 failed.\nView the build logs",
+        "Image build for im-abc123 failed with the exception:\n"
+        "Image build for im-abc123 terminated due to external shut-down. Please try again.",
+        "Image build for im-abc123 failed with the exception:\napp is stopped",
+        "App state is APP_STATE_STOPPED",
+    ):
+        assert not is_interrupted_build_error(Exception(text))
+
+
+def test_an_interrupted_build_is_infra_and_makes_the_runner_replaceable(tmp_path: Path) -> None:
+    from vidaio.competition.orchestrator.failures import Fault, classify_failure
+    from vidaio.competition.runners.errors import BuildError, ContenderBuildError
+    from vidaio.competition.runners.modal_runner import _ModalBuildInterruptedError
+    from vidaio.competition.runners.renewable import is_dead_runtime_error
+
+    runtime = _Runtime()
+
+    def interrupted(checkout, dockerfile):
+        raise _ModalBuildInterruptedError(
+            "the Modal image build was interrupted by the platform, not by the "
+            f"Dockerfile: _FakeImageBuildError: {_SHUT_DOWN}"
+        )
+
+    runtime.build_contender_image = interrupted
+    runner, spec = _make_runner(tmp_path, runtime, output_poll_seconds=0.001)
+    with pytest.raises(BuildError, match="external shut-down") as err:
+        runner.build(spec)
+    assert not isinstance(err.value, ContenderBuildError)
+    assert classify_failure(err.value) is Fault.INFRA
+    # a renewable runner drops this generation, so the next attempt gets a fresh App
+    assert is_dead_runtime_error(err.value)
 
 
 def test_build_log_tail_is_bounded_in_time_and_never_raises() -> None:

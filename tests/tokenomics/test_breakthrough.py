@@ -335,3 +335,87 @@ def test_zero_baseline_result_applies_only_with_absolute_bars(cfg, mk_result) ->
         plain, rules=_rules(crown_min_score=0.95, podium_min_score=0.95)
     )
     assert resolve_reward_window(cfg, prior, nobody) == prior
+
+
+def _tie_state(live_cfg, mk_result, scores, **rules):
+    import dataclasses
+    from vidaio.tokenomics.state import CompetitionRules
+
+    result = dataclasses.replace(
+        mk_result(scores=scores), rules=CompetitionRules(crown_margin=0.05, **rules)
+    )
+    return resolve_reward_window(live_cfg, RewardWindowState(), result)
+
+
+def test_a_tie_shares_its_places_when_the_rules_say_so(live_cfg, mk_result) -> None:
+    """Competition 007's result: three entries tied on places 3 to 5."""
+    scores = (0.95, 0.94, 0.93, 0.93, 0.93, 0.92)
+    crown = {"crown_split": (0.90, 0.04, 0.03, 0.02, 0.01)}
+    shared = _tie_state(live_cfg, mk_result, scores, share_tied_places=True, **crown)
+    assert shared.kind is EmissionState.CROWN
+    assert len(shared.podium_hotkeys) == 5
+    assert shared.place_shares == (0.90, 0.04, 0.02, 0.02, 0.02)
+    # without the rule (absent or false) every place pays its own share, as before
+    for rule in ({}, {"share_tied_places": False}):
+        plain = _tie_state(live_cfg, mk_result, scores, **crown, **rule)
+        assert plain.podium_hotkeys == shared.podium_hotkeys
+        assert plain.place_shares == (0.90, 0.04, 0.03, 0.02, 0.01)
+
+
+def test_a_tie_for_first_shares_the_crown(live_cfg, mk_result) -> None:
+    state = _tie_state(
+        live_cfg, mk_result, (0.95, 0.95, 0.9), share_tied_places=True,
+        crown_split=(0.90, 0.06, 0.04),
+    )
+    assert state.place_shares == (0.48, 0.48, 0.04)
+    assert state.winner_hotkey == state.podium_hotkeys[0]
+
+
+def test_a_tie_past_the_last_paid_place_pays_everybody_in_it(live_cfg, mk_result) -> None:
+    scores = (0.95, 0.94, 0.93, 0.92) + (0.91,) * 4 + (0.90,)
+    state = _tie_state(
+        live_cfg, mk_result, scores, share_tied_places=True,
+        crown_split=(0.90, 0.04, 0.03, 0.02, 0.01),
+    )
+    assert len(state.podium_hotkeys) == 8  # 4 places, then the four tied for the fifth
+    assert state.place_shares == (0.90, 0.04, 0.03, 0.02) + (0.0025,) * 4
+    assert sum(state.place_shares) == pytest.approx(1.0)
+    everybody = _tie_state(live_cfg, mk_result, (0.95,) * 9, share_tied_places=True)
+    assert len(everybody.podium_hotkeys) == 9
+    assert len(set(everybody.place_shares)) == 1
+    assert sum(everybody.place_shares) == pytest.approx(1.0)
+
+
+def test_a_shared_tie_with_empty_places_and_almost_equal_scores(live_cfg, mk_result) -> None:
+    # two entries only, tied: the empty places' shares come to them, half each
+    two = _tie_state(live_cfg, mk_result, (0.95, 0.95), share_tied_places=True)
+    assert two.place_shares == (0.5, 0.5)
+    # a tie is exactly the same score, nothing near it
+    near = _tie_state(
+        live_cfg, mk_result, (0.95, 0.95 - 1e-15), share_tied_places=True,
+        crown_split=(0.9, 0.1),
+    )
+    assert near.place_shares == (0.9, 0.1)
+    # entries under the podium bar never join a tie or a place
+    barred = _tie_state(
+        live_cfg, mk_result, (0.95, 0.5, 0.5), share_tied_places=True, podium_min_score=0.6,
+    )
+    assert barred.place_shares == (1.0,)
+
+
+def test_places_given_by_listeners_never_tie() -> None:
+    from vidaio.tokenomics.breakthrough import PayoutPolicy, paid_places
+    from vidaio.tokenomics.state import ContenderResult
+
+    policy = PayoutPolicy(1.0, (0.6, 0.4), True, True, share_tied_places=True)
+    placed = [ContenderResult("a", 1, 0.9, listening_place=1), ContenderResult("b", 2, 0.9, listening_place=2)]
+    assert paid_places(policy, placed) == (("a", "b"), (0.6, 0.4))
+    assert paid_places(policy, []) == ((), ())
+
+
+def test_more_hotkeys_than_places_need_their_own_shares(live_cfg, mk_result) -> None:
+    import dataclasses
+
+    state = _tie_state(live_cfg, mk_result, (0.95,) * 7, share_tied_places=True)
+    with pytest.raises(ValueError, match="one to 5 podium hotkeys"):
+        dataclasses.replace(state, place_shares=())

@@ -16,7 +16,9 @@ item as a streaming rendition instead of "smallest file over a VMAF bar":
   the item.
 * **Score.** ``final = clamp((VMAF - streaming_vmaf_floor) / (100 - streaming_vmaf_floor))``
   with VMAF measured exactly as for compression (same pinned model, same anti-gaming model
-  delta and perceptual checks). There is no VMAF threshold: quality is the score.
+  delta and perceptual checks). There is no VMAF threshold: quality is the score. A manifest
+  that also carries ``quality_mix`` replaces this formula by the sealed quality mix
+  (:mod:`vidaio.scoring.sealed_mix`); the budget, the delivery rules and the checks stay.
 
 This module is dependency-light (no media tools): the scoring worker measures the packets
 (:mod:`vidaio.scoring_worker.streaming_backend`) and auditors recompute from the same data.
@@ -26,21 +28,24 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Literal, Sequence
+from typing import Literal, Mapping, Sequence
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from vidaio.scoring.config import ScoringConfig
 from vidaio.scoring.finite import require_finite
 from vidaio.scoring.gates import ReasonCode, ValidityViolation
+from vidaio.scoring.sealed_mix import SealedMix, SealedMixComponent, derive_mix, score_components
 
 __all__ = [
+    "SealedStreamingBreakdown",
     "StreamingBreakdown",
     "StreamingMeasurement",
     "StreamingPacket",
     "StreamingRules",
     "measure_streaming",
     "score_streaming",
+    "score_streaming_sealed",
     "streaming_target_kbps",
     "streaming_violations",
 ]
@@ -233,6 +238,53 @@ def score_streaming(
     return StreamingBreakdown(
         vmaf=vmaf,
         vmaf_floor=floor,
+        target_kbps=target_kbps,
+        avg_kbps=measurement.avg_kbps,
+        peak_kbps=measurement.peak_kbps,
+        max_keyframe_interval_seconds=measurement.max_keyframe_interval_seconds,
+        final=final,
+    )
+
+
+class SealedStreamingBreakdown(BaseModel):
+    """The sealed quality mix, opened: the seed, the recipe it stands for and every part."""
+
+    model_config = {"frozen": True}
+
+    kind: Literal["streaming_sealed"] = "streaming_sealed"
+    #: opens the manifest's quality_mix.seed_commitment
+    quality_seed: str
+    mix: SealedMix
+    components: dict[str, SealedMixComponent]
+    target_kbps: float
+    avg_kbps: float
+    peak_kbps: float
+    max_keyframe_interval_seconds: float
+    final: float
+
+    @field_validator("final")
+    @classmethod
+    def _final_bounded(cls, value: float) -> float:
+        if not math.isfinite(value) or not 0.0 <= value <= 1.0:
+            raise ValueError(f"final must be in [0, 1], got {value!r}")
+        return value
+
+
+def score_streaming_sealed(
+    *,
+    frames: Mapping[str, Sequence[float]],
+    quality_seed: str,
+    measurement: StreamingMeasurement,
+    target_kbps: float,
+) -> SealedStreamingBreakdown:
+    """Quality within the budget by the recipe ``quality_seed`` stands for. The delivery
+    rules are gates (``streaming_violations``), as in :func:`score_streaming`."""
+    mix = derive_mix(quality_seed)
+    final, components = score_components(frames, mix)
+    return SealedStreamingBreakdown(
+        quality_seed=quality_seed,
+        mix=mix,
+        components=components,
         target_kbps=target_kbps,
         avg_kbps=measurement.avg_kbps,
         peak_kbps=measurement.peak_kbps,

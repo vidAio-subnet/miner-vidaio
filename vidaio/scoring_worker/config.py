@@ -96,6 +96,10 @@ class ScoringWorkerConfig(BaseModel):
     request_timeout: float = 1800.0
     #: Per-subprocess budget (each ffmpeg/ffprobe invocation individually).
     subprocess_timeout: float = 120.0
+    #: The one libvmaf run of a sealed quality mix reads up to five measures of every frame
+    #: at once. It takes minutes on a long 1080p clip when several scorings share the
+    #: processors, so it has its own budget.
+    sealed_mix_timeout: float = 1200.0
     #: Maximum scorings in flight (asyncio.Semaphore) — scoring is
     #: subprocess-heavy, so this is the worker's genuine parallelism knob. The
     #: slot is held for the TRUE lifetime of the work (including a timed-out
@@ -189,6 +193,7 @@ class ScoringWorkerConfig(BaseModel):
         for name, value in (
             ("request_timeout", self.request_timeout),
             ("subprocess_timeout", self.subprocess_timeout),
+            ("sealed_mix_timeout", self.sealed_mix_timeout),
             ("queue_wait_timeout_seconds", self.queue_wait_timeout_seconds),
         ):
             if value <= 0:

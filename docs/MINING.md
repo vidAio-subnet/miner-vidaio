@@ -71,7 +71,8 @@ formula (`min(1, (0.7·(1 − rate) + 0.3·VMAF/100) / 1.12)`, zero below the VM
 on a frame-count/geometry mismatch); the other tracks have their own item scores
 ([Tracks](#tracks)). Your competition score is the **plain mean of your per-clip
 scores** (times the speed factor when the manifest has a [speed term](#speed)); ranking
-is by that mean with a stable hotkey/uid tie-break. Human review can flag a contender
+is by that mean with a stable hotkey/uid tie-break ([tied entries can still be paid the
+same](#ties)). Human review can flag a contender
 for investigation but never changes a payout.
 
 **Audited.** The shipping config enables competition emissions. Economic rank comes only
@@ -82,8 +83,8 @@ corresponding audit bundles and independently rebuilds the result, crown, and we
 
 ## How you earn
 
-The payout code is `vidaio/tokenomics/weights.py` (`EMISSION_PROFILES` holds the v3 and
-v4 shares and splits); the defaults are in [`config/default.yaml`](../config/default.yaml),
+The payout code is `vidaio/tokenomics/weights.py` (`EMISSION_PROFILES` holds the shares
+and splits of every version, v5 being the current one); the defaults are in [`config/default.yaml`](../config/default.yaml),
 and every competition anchors its own values in its manifest (`result_rules`).
 
 Competition payouts use the latest globally applied result for seven days (a newer
@@ -96,13 +97,14 @@ a result with no qualifying contender closes the window and the subnet burns unt
 next result; a deregistered paid hotkey sends its share to the sink, and an entry whose
 hotkey is not registered when the result is applied is left out of the ranking.
 
-**Tokenomics v4 (from the frame-interpolation competition on).** Competitions run every
+**Tokenomics v4 and v5 (from the frame-interpolation competition on).** Competitions run every
 two weeks and a result pays for **two weeks** (336 hours), so each result covers the time
-until the next one. A gap with no active result no longer burns everything: **50 % burns
-and 50 % goes to the licensing treasury**, a registered hotkey that pays licensing fees to
-winners whose solutions run on the VidAIO website. While a window is active the treasury
-keeps **0.5 %** so it stays registered, and the window's pot and split apply to the other
-99.5 % (a 90/4/3/2/1 crown pays 89.55/3.98/2.985/1.99/0.995 % of emissions). Every epoch
+until the next one. The licensing treasury, a registered hotkey that pays licensing fees to
+winners whose solutions run on the VidAIO website, keeps **0.5 %** so it stays registered.
+A gap with no active result **burns the other 99.5 %** (tokenomics v5, since January 2027;
+under v4 a gap burned 50 % and sent 50 % to the treasury). While a window is active, its pot
+and split apply to the other 99.5 % (a 90/4/3/2/1 crown pays 89.55/3.98/2.985/1.99/0.995 %
+of emissions). Every epoch
 log names the treasury hotkey it pays (`treasury_hotkey`), and auditors check it against
 their own policy; an unregistered treasury's share burns. Every competition anchors these values in its
 manifest (`result_rules`), so check the manifest of the competition you enter: the pot
@@ -247,6 +249,26 @@ printf '%s\n%s\n%s\n%s\n%s' <competition id> <hotkey ss58> <repo url> <commit sh
 ```
 
 The same view shows `paused` while an operator has paused the competition.
+
+### Ties
+
+When the manifest's `result_rules` carry `share_tied_places: true` (competitions created
+from January 2027 on), entries with **exactly the same score are paid the same**. The
+shares of the places they hold together are added up and divided equally, and the next entry
+takes the place after them:
+
+| Result, with a 90/4/3/2/1 split | Paid |
+|---|---|
+| three entries tied on places 3 to 5 | 2 % each (3 + 2 + 1, divided by 3) |
+| two entries tied for first | 47 % each (90 + 4, divided by 2); the next one is third and gets 3 % |
+| four entries tied on place 5 | 0.25 % each (1 divided by 4) |
+
+Only the exact score counts, not the rounded one you see in a table. The list still shows
+one order for tied entries (by hotkey), which changes nothing about their pay. The rule of
+one entry per operator below applies first: the same source tree or the same output files
+never form a tie, and near-duplicates are reviewed. Places decided by a listening round
+(dubbing) are given one by one and never tie.
+Without the field, every place pays its own share and an exact tie follows the hotkey order.
 
 ### One entry per operator
 
@@ -577,6 +599,8 @@ file over a VMAF bar. The contract above is unchanged (same `run.sh`, same limit
 - *Score:* `(VMAF − 60) / 40`, clamped to [0, 1]. VMAF is measured as for compression (same
   pinned model, the second-model check and the chroma and tone checks against sharpening
   or colour tricks). There is no VMAF threshold: quality is the score.
+  When the manifest carries `quality_mix`, the score is the
+  [sealed quality mix](#sealed-quality-mix) instead; every other rule here stays.
 - *Speed counts* when the manifest's `result_rules` carry a speed term
   ([Speed](#speed)), with `speed_inserted_frames` = the output frames over the hidden set.
 - *Licences:* the same as the other tracks, as the streaming example's README states: the
@@ -585,6 +609,59 @@ file over a VMAF bar. The contract above is unchanged (same `run.sh`, same limit
 - The code is `vidaio/scoring/streaming.py` and `vidaio/scoring_worker/streaming_backend.py`.
   Start from `examples/competition_contenders/streaming_example/`: a complete x264 entry
   that measures its own packets, with a local self-test.
+
+#### Sealed quality mix
+
+A streaming manifest with a `quality_mix` block is scored on several quality measures at
+once. You know every measure and how they are combined. You do not know the exact numbers
+until the result.
+
+*Why.* A score that is one public number gets optimised instead of the picture. On earlier
+clips, files that gained VMAF had lost colour that a viewer sees at once, because VMAF does
+not look at colour. The winner should be the encoder with the best picture, on any clip.
+
+*What is measured,* on every frame against the clip you were given:
+
+| Measure | What it looks at | Counted |
+|---|---|---|
+| `vmaf_v1` | VMAF v1: detail, movement, colour and banding; sharpening above the source earns nothing | always |
+| `color` | colour difference in every pixel (CIEDE2000) | always |
+| `vmaf_neg` | VMAF 0.6.1 without credit for sharpening or contrast | drawn |
+| `ms_ssim` | structure at several sizes | drawn |
+| `psnr_hvs` | error weighted by what the eye notices | drawn |
+| `temporal` | change from frame to frame: flicker, pumping, frozen grain | drawn |
+| `lpips` | difference seen by a neural network, on frames spread over the clip | drawn |
+
+*How a clip is scored.* Each measure is placed on 0 to 1 between two public values, frame by
+frame. A plain AV1 encode of a difficult clip lands near 0.5. A share of the clip's result comes from its worst frames, and a share of the score
+from its lowest measure. The rest is the weighted mean of the measures.
+
+*What is sealed.* Which of the drawn measures count (three or four of the five), the weight
+of each, the share of the worst frames and of the lowest measure, and which frames `lpips`
+reads. The ranges they are drawn from are public: `MEASURES` and the constants under it in
+`vidaio/scoring/sealed_mix.py`. All of it is derived from one 32-byte seed, a new one for
+every competition.
+
+*How you can check it.* The manifest publishes the SHA-256 of the seed before enrollment
+opens, so nobody can change the recipe afterwards, us included. Every score packet carries
+the seed (`quality_seed`, 32 bytes written in hex), published with the results. Hash the
+bytes, not the hex text (`seed_commitment` in `vidaio/scoring/sealed_mix.py` does it), compare
+the hash with the manifest and run `derive_mix` to get the recipe your entry was scored with.
+
+*Pointers.*
+
+- Encode for the picture. An encoder that is good on all seven measures is good under every
+  recipe that can be drawn.
+- Never give up one measure to win another: the lowest one counts a second time.
+- Keep colour. Spending all bits on brightness loses `color` and `vmaf_v1`.
+- Look after the hardest seconds. The worst frames count more than the others.
+- Do not sharpen, raise contrast or smooth grain to move a number. We tried each on a set of
+  test clips with an AV1 encoder, under 1,000 random recipes. On the average of the clips,
+  sharpening and smoothing lost under every recipe and contrast lost under most. A single clip
+  can gain a little under a recipe you cannot know, and a file that pushes harder scores 0
+  (VMAF more than 3 points above VMAF NEG).
+- Test on clips you have never tuned on. The hidden clips are hard and unlike the
+  practice pack.
 
 ### Faithful upscaling (track `upscaling`, faithful scoring)
 
@@ -902,10 +979,22 @@ competition, `list` shows whether `LICENSE` and `LICENSES.md` are required.
   (`snapshot.debian.org`, `snapshot.ubuntu.com`). An entry with an unpinned download is
   rejected. `python scripts/competition_precheck.py <repo> --commit
   <sha> --commercial` flags the common cases.
-- *When it is checked.* Entries are checked in the 24 h between the enrollment deadline
-  and the start of evaluation; an entry that breaks these rules is rejected then, publicly
-  with the reason, and never scored. A violation found later, until the competition
-  completes, takes the entry out the same way: it leaves the scoring and the result.
+- *Public downloads (from competition 008 on).* Every file your build downloads must be open
+  to anyone: no account, no token, no password, no access request, and no link that expires.
+  It must still be there when the result is published. Weights you trained yourself count
+  too: put them at a public address, or in your repository if they fit its 512 MiB limit (a
+  private repository is fine, see [above](#use-a-private-repository)). Never put a token in
+  your repository. An entry that breaks this rule is rejected after the deadline. The same
+  `--commercial` check flags the common cases.
+- *When it is checked.* From competition 008 on, licences and downloads are reviewed while
+  enrollment is open, on the version your entry holds at that moment. If something is wrong
+  we tell you, and you can fix it and `--replace` before the deadline. Nothing is rejected
+  before the deadline, and what counts is the version you hold then: enroll early, because a
+  change made in the last hours may only be reviewed afterwards. The final check is in the
+  24 h between the deadline and the start of evaluation; an entry that breaks these rules is
+  rejected then, publicly with the reason, and never scored. A violation found later, until
+  the competition completes, takes the entry out the same way: it leaves the scoring and
+  the result.
 
 ### Licence rulings so far
 

@@ -88,6 +88,7 @@ _REQUIRED_PAYOUT_BACKENDS = frozenset(
         "upscaling_generative_metrics",
         "generative_weights",
         "streaming_packets",
+        "sealed_mix_metrics",
         "lpips",
         "python",
     }
@@ -114,6 +115,7 @@ INTERPOLATION_METRICS_VERSION = "interpolation-metrics/1"
 UPSCALING_FAITHFUL_METRICS_VERSION = "upscaling-faithful-metrics/1"
 UPSCALING_GENERATIVE_METRICS_VERSION = "upscaling-generative-metrics/1"
 STREAMING_PACKETS_VERSION = "streaming-packets/1"
+SEALED_MIX_METRICS_VERSION = "sealed-mix-metrics/1"
 
 
 def complete_payout_backend_versions(
@@ -158,6 +160,9 @@ def complete_payout_backend_versions(
             "upscaling_generative_metrics": UPSCALING_GENERATIVE_METRICS_VERSION,
             "generative_weights": f"sha256:{generative_weights_digest()}",
             "streaming_packets": STREAMING_PACKETS_VERSION,
+            # streaming compression with a sealed quality mix: which libvmaf features and
+            # models are read per frame (vidaio/scoring_worker/sealed_mix_backend.py)
+            "sealed_mix_metrics": SEALED_MIX_METRICS_VERSION,
             "lpips": f"lpips/{_distribution_version('lpips')}",
             "python": (
                 f"{platform.python_implementation().lower()}/"

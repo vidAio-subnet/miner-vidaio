@@ -274,3 +274,115 @@ async def test_operator_abort_frees_the_running_slot(orchestrator_factory, fixtu
     from vidaio.competition import repository as repo
 
     assert repo.running_competition_id(orch.conn) is None
+
+
+def test_contender_controlled_text_never_reads_as_a_dead_runtime() -> None:
+    """A contender's failure carries its own build log / program output. A marker
+    inside that text must not drop the runtime for everyone after it."""
+    from vidaio.competition.runners.errors import BuildTimeout, ContenderBuildError
+
+    runner, made, _log, _now = _runner()
+    runner.acquire()
+    made[0].fail_with = ContenderBuildError(
+        "contender Dockerfile was rejected by Modal: ...\nbuild log:\nApp is stopped"
+    )
+    with pytest.raises(ContenderBuildError):
+        runner.build(object())
+    assert runner.active and len(made) == 1
+    # a build timeout really closed the App: that generation must go
+    made[0].fail_with = BuildTimeout(
+        "the owned ephemeral App was closed and this runner must be replaced"
+    )
+    with pytest.raises(BuildTimeout):
+        runner.build(object())
+    assert not runner.active
+
+
+async def test_a_runtime_that_dies_under_a_final_build_is_replaced_not_judged(
+    orchestrator_factory, fixture_repos
+) -> None:
+    """Modal shut a build down (dead App). The entry is not BUILD_FAILED and nobody
+    has to clear a halt: the next tick builds it on a fresh generation."""
+    from orchestrator_support import FINALIZATION, M
+    from vidaio.competition import repository as repo
+    from vidaio.competition.orchestrator import persistence as pers
+    from vidaio.competition.runners.errors import BuildError
+
+    made: list[FakeRunner] = []
+    holder: dict = {}
+
+    class DyingRunner(FakeRunner):
+        def build(self, contender):
+            raise BuildError(
+                "the Modal image build was interrupted by the platform, not by the "
+                "Dockerfile: ImageBuildError: Image build for im-abc terminated due to "
+                "external shut-down. Please try again.; this runner must be replaced"
+            )
+
+    def factory(sequence: int, _resources=None) -> FakeRunner:
+        inner = (DyingRunner if sequence == 1 else FakeRunner)(holder["outputs"])
+        made.append(inner)
+        return inner
+
+    renewable = RenewableRunner(factory, idle_grace_seconds=0.0)
+    orch = orchestrator_factory(repos=fixture_repos, runner=renewable)
+    holder["outputs"] = orch.outputs_dir
+    cid = await start_and_enroll(orch, build_manifest("comp-dying"), ["hk-a"])
+    offset = 0
+    while phase(orch, cid) is Phase.BUILDING or offset == 0 or len(made) < 2:
+        await orch.step(FINALIZATION + offset * M)
+        offset += 1
+        assert offset < 40
+        assert not pers.is_halted(orch.conn, cid)
+    real = [c for c in repo.list_contenders(orch.conn, cid) if not c.is_calibration]
+    assert [c.status for c in real] == ["BUILT"]
+    assert real[0].contender_id in made[1].build_calls  # built on generation 2
+    assert not pers.is_halted(orch.conn, cid)
+
+
+async def test_a_build_timeout_fails_that_entry_only_and_the_next_one_still_builds(
+    orchestrator_factory, fixture_repos
+) -> None:
+    """A build timeout closes the App. The slow entry is BUILD_FAILED; the entry
+    after it is built on a fresh generation, with no halt."""
+    from orchestrator_support import FINALIZATION, M
+    from vidaio.competition import repository as repo
+    from vidaio.competition.orchestrator import persistence as pers
+    from vidaio.competition.runners.errors import BuildTimeout
+
+    made: list[FakeRunner] = []
+    holder: dict = {"slow": None}
+
+    class SlowFirstEntry(FakeRunner):
+        def build(self, contender):
+            if contender.repo_url == holder["slow"]:
+                self.build_calls.append(contender.contender_id)
+                raise BuildTimeout(
+                    "fresh Modal image build exceeded 1800s; the owned ephemeral App "
+                    "was closed and this runner must be replaced"
+                )
+            return super().build(contender)
+
+    def factory(_sequence: int, _resources=None) -> FakeRunner:
+        inner = SlowFirstEntry(holder["outputs"])
+        made.append(inner)
+        return inner
+
+    renewable = RenewableRunner(factory, idle_grace_seconds=0.0)
+    orch = orchestrator_factory(repos=fixture_repos, runner=renewable)
+    holder["outputs"] = orch.outputs_dir
+    cid = await start_and_enroll(orch, build_manifest("comp-slow"), ["hk-a", "hk-b"])
+    entrants = [c for c in repo.list_contenders(orch.conn, cid) if not c.is_calibration]
+    holder["slow"] = entrants[0].repo_url
+    offset = 0
+    while offset == 0 or phase(orch, cid) in (Phase.ENROLLING, Phase.BUILDING) or offset < 3:
+        await orch.step(FINALIZATION + offset * M)
+        offset += 1
+        assert offset < 40
+        halts = [r["payload_json"] for r in orch.conn.execute(
+            "select payload_json from events where competition_id=? and event_type like '%halt%'", (cid,))]
+        assert not pers.is_halted(orch.conn, cid), halts
+    by_id = {c.contender_id: c.status for c in repo.list_contenders(orch.conn, cid)}
+    assert by_id[entrants[0].contender_id] == "BUILD_FAILED"
+    assert by_id[entrants[1].contender_id] not in ("ACCEPTED", "BUILD_FAILED")
+    assert len(made) >= 2

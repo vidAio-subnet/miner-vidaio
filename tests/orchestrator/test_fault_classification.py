@@ -335,8 +335,10 @@ async def test_scorer_4xx_zeroes_the_item_but_5xx_halts(
                 raise ScoringClientError(
                     "unusable container",
                     status_code=422,
-                    error_code="not_a_regular_file",
-                    error_field="output",  # the CONTENDER's own bytes
+                    # about the CONTENT of the contender's own bytes (a worker that
+                    # cannot read a file the orchestrator holds is another matter)
+                    error_code="undecodable_media",
+                    error_field="output",
                 )
             return super().score_item(competition_id, contender_id, item, output)
 

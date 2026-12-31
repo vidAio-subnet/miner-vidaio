@@ -23,7 +23,7 @@ from vidaio.scoring.interpolation_formula import InterpolationBreakdown
 from vidaio.scoring.upscaling_faithful_formula import UpscalingFaithfulBreakdown
 from vidaio.scoring.upscaling_generative_formula import UpscalingGenerativeBreakdown
 from vidaio.scoring.removal_formula import RemovalBreakdown
-from vidaio.scoring.streaming import StreamingBreakdown
+from vidaio.scoring.streaming import SealedStreamingBreakdown, StreamingBreakdown
 
 Breakdown = Annotated[
     Union[
@@ -33,6 +33,7 @@ Breakdown = Annotated[
         InterpolationBreakdown,
         UpscalingFaithfulBreakdown,
         StreamingBreakdown,
+        SealedStreamingBreakdown,
         UpscalingGenerativeBreakdown,
         DubbingBreakdown,
     ],
@@ -240,6 +241,7 @@ def compose_item_score(
         | InterpolationBreakdown
         | UpscalingFaithfulBreakdown
         | StreamingBreakdown
+        | SealedStreamingBreakdown
         | UpscalingGenerativeBreakdown
         | DubbingBreakdown
         | None

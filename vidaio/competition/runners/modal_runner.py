@@ -635,6 +635,11 @@ class ModalSandboxRunner:
         except Exception as exc:
             if isinstance(exc, _ModalContenderImageBuildError):
                 raise ContenderBuildError(str(exc)) from exc
+            if isinstance(exc, _ModalBuildInterruptedError):
+                # Ours, not the entry's: never BUILD_FAILED. The wording makes a
+                # renewable runner drop this generation, so the next attempt builds
+                # on a fresh App.
+                raise BuildError(f"{exc}; this runner must be replaced") from exc
             raise BuildError(
                 f"fresh Modal image build could not run: {_modal_error_text(exc)}"
             ) from exc
@@ -1707,6 +1712,25 @@ class _ModalContenderImageBuildError(Exception):
     """Modal explicitly rejected the contender-controlled image build."""
 
 
+class _ModalBuildInterruptedError(Exception):
+    """Modal ended the image build for a reason of its own (never the entry's)."""
+
+
+#: The fixed start of the ``ImageBuildError`` the Modal SDK raises for a build whose
+#: result is TERMINATED (modal/_image.py): "Image build for im-... terminated due to
+#: external shut-down. Please try again." or "... with the exception:\n<text>". Seen
+#: 2026-12-17: the ephemeral App had died during a long enrollment window and every
+#: build on it ended this way within seconds, before any Dockerfile step. Only this
+#: SDK-written prefix is matched, never text a Dockerfile could influence.
+_INTERRUPTED_BUILD_RE = re.compile(
+    r"\AImage build for im-[A-Za-z0-9]+ terminated due to external shut-down[. ]"
+)
+
+
+def is_interrupted_build_error(exc: BaseException) -> bool:
+    return _INTERRUPTED_BUILD_RE.match(str(exc)) is not None
+
+
 class _SdkProcess:
     def __init__(self, raw: Any) -> None:
         self._raw = raw
@@ -1914,6 +1938,14 @@ class ModalSdkRuntime:
             )
             image.build(self._app)
         except self._modal.exception.ImageBuildError as exc:
+            if is_interrupted_build_error(exc):
+                # Modal stopped the build itself (the App behind it is gone, or the
+                # builder was shut down). No Dockerfile step decided this, so it says
+                # nothing about the entry.
+                raise _ModalBuildInterruptedError(
+                    "the Modal image build was interrupted by the platform, not by the "
+                    f"Dockerfile: {_modal_error_text(exc)}"
+                ) from exc
             message = f"contender Dockerfile was rejected by Modal: {_modal_error_text(exc)}"
             # Modal's own message names only a build id the entrant cannot open; the
             # failed layer's log tail is what tells them which step broke.

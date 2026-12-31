@@ -260,6 +260,7 @@ SCORER_REQUIRED_PAYOUT_BACKENDS = frozenset(
         "generative_weights",
         # streaming compression (competition track): packet sizes, timestamps, keyframes
         "streaming_packets",
+        "sealed_mix_metrics",
         "lpips",
         "python",
     }

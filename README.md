@@ -46,7 +46,7 @@ Details: [How competitions work](docs/MINING.md#how-competitions-work).
 - A result pays for **two weeks (336 hours)**, until the next one. While a window is
   active the licensing treasury keeps 0.5 % and the split applies to the other 99.5 %.
   A result with no qualifying contender closes the window; a gap with no active result
-  burns 50 % and sends 50 % to the licensing treasury.
+  burns 99.5 % and keeps 0.5 % for the licensing treasury.
 - Each competition anchors its own pot, split and bars in its manifest
   (`result_rules`): check the manifest of the competition you enter.
 - **[One operator, one paid place](docs/MINING.md#one-entry-per-operator).**

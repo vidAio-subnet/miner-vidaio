@@ -28,7 +28,11 @@ import threading
 import time
 from typing import Any, Callable
 
-from vidaio.competition.runners.errors import RunnerUnavailableError
+from vidaio.competition.runners.errors import (
+    BuildTimeout,
+    ContenderFaultError,
+    RunnerUnavailableError,
+)
 
 _LOG = logging.getLogger("vidaio.competition.runners.renewable")
 
@@ -221,7 +225,13 @@ class RenewableRunner:
             try:
                 return getattr(inner, name)(*args, **kwargs)
             except BaseException as exc:
-                if is_dead_runtime_error(exc):
+                # A contender's own failure carries text it controls (build log, its
+                # program's output): never read "the runtime is gone" out of that. A
+                # build timeout is the exception: the runner closed its App itself.
+                ours = not isinstance(exc, ContenderFaultError) or isinstance(
+                    exc, BuildTimeout
+                )
+                if ours and is_dead_runtime_error(exc):
                     with self._lock:
                         if self._inner is inner:
                             self._discard(f"remote runtime is gone: {exc}")

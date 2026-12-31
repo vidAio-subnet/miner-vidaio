@@ -131,6 +131,9 @@ class CreateCompetitionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     manifest: dict[str, Any]
+    #: The seed behind the manifest's sealed ``quality_mix`` (64 hex). Kept by the
+    #: orchestrator, never returned by this API.
+    quality_seed: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
 
 class EnrollRequest(BaseModel):
@@ -330,7 +333,7 @@ def create_control_app(
                 detail={"code": "invalid_manifest", "message": str(exc)},
             ) from exc
         try:
-            orch.create_competition(manifest, orch.now())
+            orch.create_competition(manifest, orch.now(), quality_seed=body.quality_seed)
         except EarningManifestError as exc:
             raise HTTPException(
                 status_code=422,

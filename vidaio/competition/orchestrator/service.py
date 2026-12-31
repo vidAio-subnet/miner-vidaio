@@ -137,10 +137,12 @@ import asyncio
 import contextlib
 import hashlib
 import json
+import os
 import re
 import sqlite3
 import shutil
 import time
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -204,7 +206,22 @@ from vidaio.competition.orchestrator import listening_stage
 from vidaio.competition.orchestrator import persistence as pers
 from vidaio.competition.orchestrator.results import ResultNotReady
 from vidaio.competition.orchestrator.config import OrchestratorConfig
-from vidaio.competition.orchestrator.failures import Fault, classify_failure, fault_code
+from vidaio.competition.orchestrator.failures import (
+    Fault,
+    classify_failure,
+    fault_code,
+    unwrap,
+)
+from vidaio.competition.orchestrator.quality_seeds import quality_seed_problem, store_quality_seed
+from vidaio.competition.orchestrator.scoring_client import (
+    ScoringPoolDisagreement,
+    ScoringWorkerCannotReadOutput,
+    ScoringWorkerSaturated,
+    output_copy_is_intact,
+    rejection_names_the_output_path,
+    text_without_credentials,
+    url_without_credentials,
+)
 from vidaio.competition.orchestrator.zero_packets import (
     ReservedScorerIdentity,
     assert_not_reserved,
@@ -220,6 +237,7 @@ from vidaio.services.commitment_capacity import (
 from vidaio.competition.runners import safeio
 from vidaio.competition.runners.docker_runner import DockerSandboxRunner
 from vidaio.competition.runners.errors import (
+    BuildTimeout,
     CheckoutError,
     CheckoutRejectedError,
     UnsafePathError,
@@ -482,6 +500,80 @@ class Orchestrator(BaseService):
         self.health.register_check("control_api", self._check_control_api)
         self.control_app = self._build_control_app()
         self.public_app = self._build_public_app()
+        self._scoring_parallel = self._effective_scoring_parallel()
+
+    def _scoring_client_signal(self, name: str) -> None:
+        """Call an optional method of the scoring client (the HTTP client's
+        ``stop_waiting`` / ``resume_waiting``; in-process test clients have none)."""
+        signal = getattr(self.scoring_client, name, None)
+        if callable(signal):
+            signal()
+
+    def _effective_scoring_parallel(self) -> int:
+        """`scoring_parallel_items`, held to what the event loop's default thread
+        pool can spare: every scoring request occupies one of its threads, and
+        `_SCORING_SPARE_THREADS` of them stay free for everything else that uses the
+        pool."""
+        configured = max(1, int(self.cfg.scoring_parallel_items))
+        threads = default_executor_threads()
+        limit = max(1, threads - _SCORING_SPARE_THREADS)
+        effective = min(configured, limit)
+        fields = log_fields(
+            scoring_parallel_items=configured,
+            effective=effective,
+            default_executor_threads=threads,
+            limit=limit,
+        )
+        workers = list(self.cfg.scoring_worker_urls)
+        if workers:
+            # A pool measures workers x slots requests at once. The stage keeps up
+            # to twice that out: a request whose worker is busy waits for that
+            # worker (it is counted, not measured), and without the look-ahead such
+            # a wait would hold back the next request of a worker that is free.
+            slots = int(self.cfg.scoring_worker_slots)
+            capacity = len(workers) * slots
+            look_ahead = _POOL_LOOK_AHEAD * capacity
+            effective = min(effective, look_ahead)
+            fields["fields"].update(
+                effective=effective,
+                scoring_workers=[url_without_credentials(url) for url in workers],
+                scoring_worker_slots=slots,
+                pool_capacity=capacity,
+                pool_look_ahead=look_ahead,
+            )
+            self.log.info(
+                "scoring worker pool: an item always goes to the same worker (item "
+                "index modulo the number of workers). Every worker must be the same "
+                "image with the same scoring_worker settings, have its OWN "
+                "scoring_worker.work_dir, and see the orchestrator's input and "
+                "output pools at the same paths",
+                extra=fields,
+            )
+            if configured > look_ahead:
+                self.log.warning(
+                    "orchestrator.scoring_parallel_items is above 2 x workers x "
+                    "scoring_worker_slots, the most a scoring worker pool is given "
+                    "to hold; scoring keeps that many out instead",
+                    extra=fields,
+                )
+            elif configured < look_ahead:
+                self.log.warning(
+                    "orchestrator.scoring_parallel_items is below 2 x workers x "
+                    "scoring_worker_slots: set it to that so that every worker is "
+                    "used and none waits for the stage (a worker is still never "
+                    "sent more than its slots)",
+                    extra=fields,
+                )
+        if min(configured, limit) < configured:
+            self.log.warning(
+                "orchestrator.scoring_parallel_items is above what the default "
+                "thread pool on this host can spare (min(32, CPUs + 4) threads, "
+                "less the ones kept free); scoring uses that limit instead",
+                extra=fields,
+            )
+        else:
+            self.log.info("scoring requests sent at once", extra=fields)
+        return effective
 
     # ---- control API -----------------------------------------------------------
 
@@ -1262,6 +1354,18 @@ class Orchestrator(BaseService):
         owns that failure.
         """
         manifest = repo.get_manifest(self.conn, competition_id)
+        # Without its seed a sealed quality mix cannot be scored: say so now, not after
+        # every entry has been built and run.
+        problem = quality_seed_problem(self.cfg.work_dir, manifest)
+        if problem is not None:
+            self._halt(
+                competition_id,
+                f"{problem}. Operator action: put the plan's quality-seed.secret back as "
+                f"<work_dir>/sealed-quality/{competition_id}.seed (mode 0600, owned by uid "
+                f"{os.geteuid()}), then clear_halt.",
+                now,
+            )
+            return False
         # Nobody but the orchestrator may answer under the orchestrator-zero
         # namespace: a worker (or a manifest) that claims it would make MEASURED
         # packets indistinguishable from orchestrator gate-failure records
@@ -1276,6 +1380,18 @@ class Orchestrator(BaseService):
             return False
         try:
             identity = self.scorer_identity()
+        except ScoringPoolDisagreement as exc:
+            self._halt(
+                competition_id,
+                f"scoring worker pool disagreement: {exc}. Every worker of the pool "
+                "must be the same image with the same scoring_worker settings, or "
+                "the same request could give different packets; nothing is scored "
+                "until they agree. Operator action: redeploy the differing worker "
+                "(or take it out of orchestrator.scoring_worker_urls), then "
+                "clear_halt.",
+                now,
+            )
+            return False
         except ScorerRuntimeMismatch as exc:
             self._halt(
                 competition_id,
@@ -1677,6 +1793,43 @@ class Orchestrator(BaseService):
             # repository went away then leaves the trial queue at once, instead of
             # staying the oldest candidate until its next scheduled check.
             await self._fetch_check(competition_id, contender, now)
+
+    #: How many times one competition's BUILDING stage may replace a remote runtime
+    #: that died under a build before it halts for an operator.
+    _BUILD_RUNTIME_REPLACEMENTS = 3
+
+    def _replace_runtime_for_build(
+        self,
+        competition_id: str,
+        contender: repo.ContenderRecord,
+        cause: BaseException,
+    ) -> bool:
+        """True = the build failed because the remote runtime is gone and the stage
+        should simply run again on a fresh one (bounded per competition, per process)."""
+        from vidaio.competition.runners.errors import ContenderFaultError
+        from vidaio.competition.runners.renewable import is_dead_runtime_error
+
+        if isinstance(cause, ContenderFaultError) or not is_dead_runtime_error(cause):
+            return False
+        if not callable(getattr(self.runner, "discard", None)):
+            return False  # not a renewable runner: nothing would replace it
+        counts = self.__dict__.setdefault("_build_runtime_replacements", {})
+        used = counts.get(competition_id, 0)
+        if used >= self._BUILD_RUNTIME_REPLACEMENTS:
+            return False
+        counts[competition_id] = used + 1
+        self._discard_sandbox_runtime("the remote runtime died under a build")
+        self.log.warning(
+            "remote runtime died under a build; building again on a fresh one",
+            extra=log_fields(
+                competition_id=competition_id,
+                contender_id=contender.contender_id,
+                replacement=used + 1,
+                limit=self._BUILD_RUNTIME_REPLACEMENTS,
+                error=_short(f"{type(cause).__name__}: {cause}"),
+            ),
+        )
+        return True
 
     def _discard_sandbox_runtime(self, reason: str) -> None:
         """Drop the renewable runner's live generation now (no idle grace)."""
@@ -2638,6 +2791,11 @@ class Orchestrator(BaseService):
                 continue  # BUILT/BUILD_FAILED/REJECTED rows are done — idempotent re-entry
             if pers.is_halted(self.conn, competition_id):
                 return  # paused (or halted) while earlier builds ran
+            if getattr(self.runner, "active", True) is False:
+                # An earlier build closed the renewable runtime (a build timeout
+                # closes its App). The next tick re-enters through the runtime fence
+                # on a fresh generation instead of building on a runner that is gone.
+                return
             spec = ContenderSpec(
                 contender_id=contender.contender_id,
                 repo_url=contender.repo_url,
@@ -2657,19 +2815,40 @@ class Orchestrator(BaseService):
                                 earning_commitment.baseline_image_digest,
                                 is_calibration=True,
                             )
+                first_failure: list[BaseException] = []
+
+                async def build_once(spec: ContenderSpec = spec) -> str:
+                    try:
+                        return await asyncio.to_thread(self.runner.build, spec)
+                    except Exception as exc:
+                        if not first_failure:
+                            first_failure.append(exc)
+                        raise
+
                 image_digest = await retry_async(
-                    lambda spec=spec: asyncio.to_thread(self.runner.build, spec),
+                    build_once,
                     attempts=self.cfg.build_retry_attempts,
                     base_delay=self.cfg.retry_base_delay_seconds,
                     max_delay=self.cfg.retry_max_delay_seconds,
                 )
             except (RetriesExhausted, Exception) as exc:
+                if first_failure and isinstance(first_failure[0], BuildTimeout):
+                    # A build timeout closes the runner's App, so the retry after it
+                    # found no runtime. The verdict is the timeout's, not the retry's.
+                    exc = first_failure[0]
                 if classify_failure(exc) is not Fault.CONTENDER:
+                    cause = first_failure[0] if first_failure else exc
+                    if self._replace_runtime_for_build(competition_id, contender, cause):
+                        # The remote runtime died under this build. The next tick
+                        # re-enters through the runtime fence, which creates a fresh
+                        # generation and restores the images already built.
+                        return
                     self._halt(
                         competition_id,
                         f"building contender {contender.contender_id} failed for an "
                         f"INFRASTRUCTURE reason after "
-                        f"{self.cfg.build_retry_attempts} attempt(s): {exc}. The "
+                        f"{self.cfg.build_retry_attempts} attempt(s): {exc} (first "
+                        f"failure: {_short(f'{type(cause).__name__}: {cause}')}). The "
                         "contender is NOT marked BUILD_FAILED — its submission was "
                         "never judged. Fix the blocker and clear_halt.",
                         now,
@@ -3149,21 +3328,171 @@ class Orchestrator(BaseService):
             for c in repo.list_contenders(self.conn, competition_id)
             if c.status == "BUILT"
         ]
-        for contender in targets:
-            outputs = pers.outputs_for_contender(
-                self.conn, competition_id, contender.contender_id
+        # Up to `scoring_parallel_items` scoring requests are in flight at once; only
+        # the worker call runs in a thread. Everything that touches the database
+        # stays on this event loop, and results are PERSISTED IN THE SERIAL ORDER
+        # (contender, then item) whatever order the worker answers in: row ids, the
+        # event log and every list read back in row order are then the same as a
+        # one-at-a-time run. `pending` is that order; its head is the next row to
+        # write.
+        #
+        # THE STAGE STOPS ONCE: the first time an item halts it, or (with more than
+        # one request at a time) the first time it sees the competition halted or
+        # paused, `persist_head` returns False and is never called again. Nothing
+        # after that point is recorded; requests already sent are waited for and
+        # dropped, and re-entry scores those items again, in order.
+        #
+        # With 1 this is the serial loop, unchanged: one request, then its row, then
+        # the halt check for the next item (so the one request in flight at a pause
+        # is recorded, as it always was).
+        parallel = self._scoring_parallel
+        backlog = parallel * _SCORING_BACKLOG_FACTOR
+        self._scoring_client_signal("resume_waiting")
+        pending: deque[_PendingScore] = deque()
+
+        #: True once the stage has stopped: a request not yet recorded makes no
+        #: further attempt (its answer would be dropped anyway).
+        stopped = False
+
+        async def attempt(c: Any, i: BatchItem, o: BatchOutput) -> Any:
+            if stopped:
+                return _ScoringStopped()  # as a result: retry_async stops here
+            try:
+                answer = await _scoring_fault_as_result(
+                    asyncio.to_thread(
+                        self.scoring_client.score_item,
+                        competition_id,
+                        c.contender_id,
+                        i,
+                        o,
+                    )
+                )
+            except ScoringWorkerSaturated as exc:
+                # The client already waited its whole cap for the worker to take
+                # the request: that wait is the budget, so no further attempt.
+                return exc
+            if isinstance(answer, BaseException) and rejection_names_the_output_path(
+                answer
+            ):
+                # The worker says it cannot read the output file. Before that
+                # zeroes the entry's item, look at the file the orchestrator itself
+                # holds: when it is there, whole and of the recorded sha256, the
+                # worker's view of the output pool is wrong (a missing or stale
+                # mount). That is ours: retried, then a halt, never a zero.
+                if await asyncio.to_thread(output_copy_is_intact, self.outputs_dir, o):
+                    ours = ScoringWorkerCannotReadOutput(
+                        f"the scoring worker answered {answer.error_code} for an "
+                        "output that the orchestrator holds intact (same size and "
+                        "sha256), so the worker cannot read the output pool: check "
+                        "that the worker mounts the orchestrator's output pool at "
+                        f"the same path. The worker said: {answer}"
+                    )
+                    worker = getattr(answer, "scoring_worker", None)
+                    if worker is not None:
+                        ours.scoring_worker = worker  # type: ignore[attr-defined]
+                    raise ours from answer
+            return answer
+
+        async def request(c: Any, i: BatchItem, o: BatchOutput) -> Any:
+            return await retry_async(
+                lambda: attempt(c, i, o),
+                attempts=self.cfg.scoring_retry_attempts,
+                base_delay=self.cfg.retry_base_delay_seconds,
+                max_delay=self.cfg.retry_max_delay_seconds,
             )
-            for item_row in items:
-                if pers.is_halted(self.conn, competition_id):
-                    return  # paused or halted while an earlier item was being scored
-                item_id = item_row["item_id"]
-                if pers.has_score_row(self.conn, contender.contender_id, item_id):
-                    continue  # idempotent re-entry: already recorded
-                item = pers.batch_items_for([item_row], 0, 1)[0]
-                digest, nbytes = outputs.get(item_id, (EMPTY_SHA256, 0))
-                if nbytes <= 0 or digest == EMPTY_SHA256:
-                    # NO OUTPUT: never hand an empty file to ffmpeg (#14). Zero it
-                    # here, with a reason code, and keep going.
+
+        def zero_missing_output(contender: Any, item_row: sqlite3.Row) -> None:
+            # NO OUTPUT: never hand an empty file to ffmpeg (#14). Zero it
+            # here, with a reason code, and keep going.
+            self._zero_score_item(
+                competition_id,
+                contender,
+                item_row,
+                manifest,
+                manifest_ref,
+                batch_size,
+                code=ReasonCode.METRIC_MISSING,
+                detail=(
+                    "no output produced by the solution for this item "
+                    "(absent or zero-byte) — scored zero without invoking "
+                    "the scorer"
+                ),
+                now=now,
+            )
+
+        async def persist_head() -> bool:
+            """Wait for the oldest pending item and record it. False = the stage has
+            stopped (see above); the caller must not record anything further."""
+            head = pending[0]
+            contender, item_row = head.contender, head.item_row
+            answer: Any = None
+            failure: Exception | None = None
+            if head.task is not None:
+                try:
+                    answer = await head.task
+                except asyncio.CancelledError:
+                    raise  # the stage is being cancelled: the request stays pending
+                except Exception as exc:  # noqa: BLE001 - handled below, in order
+                    failure = exc
+                except BaseException:
+                    pending.popleft()  # the request has ended; nothing to wait for
+                    raise
+            if parallel > 1 and pers.is_halted(self.conn, competition_id):
+                # Halted or paused since this item was sent (or queued): one rule for
+                # a measured item and a no-output zero alike, it is not recorded.
+                return False
+            if head.task is None:
+                zero_missing_output(contender, item_row)
+                pending.popleft()
+                return True
+            assert head.output is not None
+            pending.popleft()  # answered and handled here, whatever follows
+            #: True while the failure, if any, is the scoring request's own
+            from_request = failure is not None or isinstance(answer, BaseException)
+            try:
+                if failure is not None:
+                    raise failure
+                packet = _unwrap_scoring_fault(answer)
+                # The worker may not answer under the orchestrator's reserved
+                # zero namespace — that is the packet-level half of the
+                # anti-impersonation rule (the /healthz check is the other).
+                _assert_packet_identity_not_reserved(packet.packet_bytes)
+                self._persist_scored_item(
+                    competition_id,
+                    contender,
+                    item_row,
+                    head.output,
+                    packet.packet_bytes,
+                    manifest_ref,
+                    manifest.scoring_version,
+                    batch_size,
+                    now,
+                )
+            except ReservedScorerIdentity as exc:
+                self._halt(
+                    competition_id, f"{exc} Operator action: {_RESERVED_FIX}", now
+                )
+                return False
+            except Exception as exc:
+                if classify_failure(exc) is Fault.CONTENDER:
+                    # The trusted scorer refused the CONTENDER'S OWN OUTPUT:
+                    # that item is zero, the competition continues (#14).
+                    code = fault_code(exc)
+                    self.m_contender_faults.labels(code=code).inc()
+                    worker = getattr(unwrap(exc), "scoring_worker", None)
+                    if worker is not None:
+                        # the zero's own text does not name the pool's worker
+                        self.log.info(
+                            "a scoring worker of the pool rejected an output; the "
+                            "item is zero",
+                            extra=log_fields(
+                                competition_id=competition_id,
+                                contender_id=contender.contender_id,
+                                item_id=item_row["item_id"],
+                                scoring_worker=worker,
+                                code=code,
+                            ),
+                        )
                     self._zero_score_item(
                         competition_id,
                         contender,
@@ -3172,85 +3501,163 @@ class Orchestrator(BaseService):
                         manifest_ref,
                         batch_size,
                         code=ReasonCode.METRIC_MISSING,
-                        detail=(
-                            "no output produced by the solution for this item "
-                            "(absent or zero-byte) — scored zero without invoking "
-                            "the scorer"
-                        ),
+                        detail=f"scorer rejected the output ({code}): {exc}"[:400],
                         now=now,
                     )
-                    continue
-                output = BatchOutput(
-                    item_id=item_id, output_sha256=digest, output_bytes=nbytes
+                    return True
+                # Scoring infra is systemic: the same worker scores everyone,
+                # so an exhausted budget (or a malformed packet) halts — the
+                # competition is NOT failed (spec §14).
+                cause = ""
+                if from_request:
+                    # Which worker, and what it last said. Only for a failure of
+                    # the request itself; with one worker the text is as it was,
+                    # except when that worker cannot read an output we hold.
+                    root = unwrap(exc)
+                    notes = []
+                    worker = getattr(root, "scoring_worker", None)
+                    if worker is not None:
+                        notes.append(f"scoring worker {worker}")
+                    if root is not exc and (
+                        self.cfg.scoring_worker_urls
+                        or isinstance(root, ScoringWorkerCannotReadOutput)
+                    ):
+                        notes.append(f"last error: {text_without_credentials(str(root))}")
+                    if notes:
+                        cause = " (" + "; ".join(notes) + ")"
+                self._halt(
+                    competition_id,
+                    f"scoring failed for contender {contender.contender_id} "
+                    f"item {item_row['item_id']}: {exc}{cause}",
+                    now,
                 )
-                try:
-                    packet = _unwrap_scoring_fault(
-                        await retry_async(
-                            lambda i=item, o=output, c=contender: (
-                                _scoring_fault_as_result(
-                                    asyncio.to_thread(
-                                        self.scoring_client.score_item,
-                                        competition_id,
-                                        c.contender_id,
-                                        i,
-                                        o,
-                                    )
-                                )
-                            ),
-                            attempts=self.cfg.scoring_retry_attempts,
-                            base_delay=self.cfg.retry_base_delay_seconds,
-                            max_delay=self.cfg.retry_max_delay_seconds,
+                return False
+            self.m_scorings.inc()
+            return True
+
+        def in_flight() -> list[asyncio.Task[Any]]:
+            return [
+                p.task for p in pending if p.task is not None and not p.task.done()
+            ]
+
+        async def make_room() -> bool:
+            """Before the next item: wait for a free request slot, then record every
+            finished item at the head of the order. False = stop the stage."""
+            while len(running := in_flight()) >= parallel:
+                await asyncio.wait(running, return_when=asyncio.FIRST_COMPLETED)
+            while pending and (
+                len(pending) >= backlog
+                or pending[0].task is None
+                or pending[0].task.done()
+            ):
+                if not await persist_head():
+                    return False
+            return True
+
+        async def dispatch_all() -> bool:
+            """False = stopped by a halt/pause seen before a new item, or by an item
+            that halted the stage."""
+            for contender in targets:
+                outputs: dict[int, tuple[str, int]] | None = None
+                for item_row in items:
+                    if not await make_room():
+                        return False
+                    if outputs is None:
+                        outputs = pers.outputs_for_contender(
+                            self.conn, competition_id, contender.contender_id
                         )
+                    if pers.is_halted(self.conn, competition_id):
+                        # paused or halted while earlier items were being scored:
+                        # no new request starts (and nothing more is recorded)
+                        return False
+                    item_id = item_row["item_id"]
+                    if pers.has_score_row(self.conn, contender.contender_id, item_id):
+                        continue  # idempotent re-entry: already recorded
+                    item = pers.batch_items_for([item_row], 0, 1)[0]
+                    digest, nbytes = outputs.get(item_id, (EMPTY_SHA256, 0))
+                    if nbytes <= 0 or digest == EMPTY_SHA256:
+                        if pending:
+                            # earlier requests are still out: keep its place in line
+                            pending.append(_PendingScore(contender, item_row, None, None))
+                        else:
+                            zero_missing_output(contender, item_row)
+                        continue
+                    output = BatchOutput(
+                        item_id=item_id, output_sha256=digest, output_bytes=nbytes
                     )
-                    # The worker may not answer under the orchestrator's reserved
-                    # zero namespace — that is the packet-level half of the
-                    # anti-impersonation rule (the /healthz check is the other).
-                    _assert_packet_identity_not_reserved(packet.packet_bytes)
-                    self._persist_scored_item(
-                        competition_id,
-                        contender,
-                        item_row,
-                        output,
-                        packet.packet_bytes,
-                        manifest_ref,
-                        manifest.scoring_version,
-                        batch_size,
-                        now,
-                    )
-                except ReservedScorerIdentity as exc:
-                    self._halt(
-                        competition_id, f"{exc} Operator action: {_RESERVED_FIX}", now
-                    )
-                    return
-                except Exception as exc:
-                    if classify_failure(exc) is Fault.CONTENDER:
-                        # The trusted scorer refused the CONTENDER'S OWN OUTPUT:
-                        # that item is zero, the competition continues (#14).
-                        code = fault_code(exc)
-                        self.m_contender_faults.labels(code=code).inc()
-                        self._zero_score_item(
-                            competition_id,
+                    pending.append(
+                        _PendingScore(
                             contender,
                             item_row,
-                            manifest,
-                            manifest_ref,
-                            batch_size,
-                            code=ReasonCode.METRIC_MISSING,
-                            detail=f"scorer rejected the output ({code}): {exc}"[:400],
-                            now=now,
+                            output,
+                            asyncio.create_task(request(contender, item, output)),
                         )
-                        continue
-                    # Scoring infra is systemic: the same worker scores everyone,
-                    # so an exhausted budget (or a malformed packet) halts — the
-                    # competition is NOT failed (spec §14).
-                    self._halt(
-                        competition_id,
-                        f"scoring failed for contender {contender.contender_id} "
-                        f"item {item_id}: {exc}",
-                        now,
                     )
-                    return
-                self.m_scorings.inc()
+            return True
+
+        cancelled = False
+        try:
+            # After every item is sent, record what is still out, in order. A False
+            # from either step is final: the loop never records past it.
+            finished = await dispatch_all()
+            while finished and pending:
+                finished = await persist_head()
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        finally:
+            dropped = [p.task for p in pending if p.task is not None]
+            queued_zeros = len(pending) - len(dropped)
+            stopped = True
+            if dropped:
+                # requests waiting for a full worker give up instead of resending
+                self._scoring_client_signal("stop_waiting")
+            if cancelled:
+                # Shutdown must not wait for the worker (a request can take many
+                # minutes). The tasks are cancelled and observed here, but a
+                # score_item call already running in a thread cannot be interrupted:
+                # it runs on until the worker answers or its timeout ends, and its
+                # answer is discarded.
+                running = sum(1 for task in dropped if not task.done())
+                for task in dropped:
+                    task.cancel()
+            else:
+                running = 0
+            answers = (
+                await asyncio.gather(*dropped, return_exceptions=True) if dropped else []
+            )
+            failed = [
+                a
+                for a in answers
+                if isinstance(a, BaseException)
+                and not isinstance(a, (asyncio.CancelledError, _ScoringStopped))
+            ]
+            for exc in failed:
+                self.log.debug(
+                    "a scoring request that was not recorded had failed",
+                    extra=log_fields(
+                        competition_id=competition_id,
+                        error=f"{type(exc).__name__}: {exc}"[:500],
+                    ),
+                )
+            if dropped or queued_zeros:
+                self.log.warning(
+                    "scoring stage cancelled; scoring requests still running in "
+                    "threads were left to end on their own, nothing of them is "
+                    "recorded"
+                    if cancelled
+                    else "scoring stopped before every item already sent was "
+                    "recorded; those items are scored again on re-entry",
+                    extra=log_fields(
+                        competition_id=competition_id,
+                        requests_dropped=len(dropped),
+                        requests_failed=len(failed),
+                        zeros_not_recorded=queued_zeros,
+                        threads_left_running=running,
+                    ),
+                )
+        if not finished:
+            return
         if (
             repo.count_missing_item_scores(self.conn, competition_id) == 0
             and repo.count_missing_calibration_rows(self.conn, competition_id) == 0
@@ -4108,7 +4515,9 @@ class Orchestrator(BaseService):
         )
         return True
 
-    def create_competition(self, manifest: CompetitionManifest, now: datetime) -> None:
+    def create_competition(
+        self, manifest: CompetitionManifest, now: datetime, *, quality_seed: str | None = None
+    ) -> None:
         # Reject before persistence/anchoring: the committed manifest must permit
         # the exact GPU this live runner will request from Modal.
         self._assert_manifest_gpu(manifest)
@@ -4133,6 +4542,12 @@ class Orchestrator(BaseService):
             or self.cfg.baseline_registry_db_path is not None
         ):
             self._require_active_baseline(manifest)
+        # A sealed quality mix is worth nothing without its seed: keep it first, so no
+        # competition can exist whose scores nobody could compute.
+        store_quality_seed(
+            self.cfg.work_dir, manifest, quality_seed,
+            exists=repo.get_competition(self.conn, manifest.competition_id) is not None,
+        )
         self.engine.create_competition(self.conn, manifest, now)
 
     def _require_active_baseline(self, manifest: CompetitionManifest) -> None:
@@ -4300,6 +4715,9 @@ class Orchestrator(BaseService):
                 "no SQLite-only fallback (the project design record rule 8)"
             )
         manifest = repo.get_manifest(self.conn, competition_id)
+        problem = quality_seed_problem(self.cfg.work_dir, manifest)
+        if problem is not None:
+            raise ValueError(f"nothing was anchored: {problem}")
         if manifest.baseline is None:
             # A baseline-free competition commits null baseline provenance; its
             # result is decided by the anchored absolute bars (checked at creation).
@@ -5152,6 +5570,43 @@ def _unwrap_fault(outcome: Any) -> Any:
     if isinstance(outcome, ContenderFaultError):
         raise outcome
     return outcome
+
+
+def default_executor_threads() -> int:
+    """Threads of the event loop's default executor, which `asyncio.to_thread` uses
+    (concurrent.futures.ThreadPoolExecutor's own default)."""
+    cpus = getattr(os, "process_cpu_count", os.cpu_count)() or 1
+    return min(32, cpus + 4)
+
+
+#: Threads of the default pool that scoring never takes.
+_SCORING_SPARE_THREADS = 2
+
+
+class _ScoringStopped(Exception):
+    """The answer of a scoring request that made no further attempt because the
+    stage had stopped. Never recorded, never a fault."""
+
+
+#: `_stage_scoring` holds at most this many times `scoring_parallel_items` items that
+#: are sent but not yet recorded. Results are recorded in order, so one slow item at
+#: the head would otherwise stop new requests although the worker has free slots.
+_SCORING_BACKLOG_FACTOR = 4
+
+#: Requests the stage keeps out for a pool, per request the pool measures at once.
+_POOL_LOOK_AHEAD = 2
+
+
+@dataclass(frozen=True)
+class _PendingScore:
+    """One (contender, item) of the scoring stage, waiting for its turn to be
+    recorded. ``task`` is the scoring request; ``None`` (with no ``output``) is an
+    item without output, zero-scored locally when its turn comes."""
+
+    contender: Any
+    item_row: sqlite3.Row
+    output: BatchOutput | None
+    task: asyncio.Task[Any] | None
 
 
 async def _scoring_fault_as_result(awaitable: Any) -> Any:

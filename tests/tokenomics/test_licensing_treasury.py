@@ -1,4 +1,4 @@
-"""Tokenomics v4: the licensing treasury takes half of a gap and 0.5 % of a window."""
+"""The licensing treasury takes 0.5 % of a window, and of a gap half (v4) or 0.5 % (v5)."""
 
 from __future__ import annotations
 
@@ -29,6 +29,10 @@ def _v4(**overrides) -> TokenomicsConfig:
             **overrides,
         }
     )
+
+
+def _v5(**overrides) -> TokenomicsConfig:
+    return _v4(**{**EMISSION_PROFILES["v5"], **overrides})
 
 
 def _row(uid: int, hotkey: str) -> MinerSnapshot:
@@ -64,6 +68,30 @@ def test_a_gap_pays_half_to_the_registered_treasury_and_burns_half() -> None:
         _v4(), [_row(7, TREASURY)], burn_uid=BURN, reward_state=RewardWindowState(), now=NOW
     )
     assert weights == {7: 0.5, BURN: 0.5}
+
+
+def test_v5_burns_a_gap_except_for_half_a_percent() -> None:
+    assert emission_profile(_v5()) == "v5"
+    ensure_locked_levers(_v5())
+    weights = build_weight_vector(
+        _v5(), [_row(7, TREASURY)], burn_uid=BURN, reward_state=RewardWindowState(), now=NOW
+    )
+    assert weights == {7: 0.005, BURN: 0.995}
+    assert build_weight_vector(
+        _v5(), [], burn_uid=BURN, reward_state=RewardWindowState(), now=NOW
+    ) == {BURN: 1.0}
+
+
+def test_v5_changes_the_gap_only() -> None:
+    differs = {k for k, v in EMISSION_PROFILES["v5"].items() if EMISSION_PROFILES["v4"][k] != v}
+    assert differs == {"idle_burn_share", "idle_treasury_share"}
+    rows = [_row(5, "winner"), _row(7, TREASURY)]
+    paid = [
+        build_weight_vector(c, rows, burn_uid=BURN, reward_state=_crown_window(), now=NOW)
+        for c in (_v4(), _v5())
+    ]
+    assert paid[0] == paid[1]
+    assert reward_parameter_digest(_v4()) != reward_parameter_digest(_v5())
 
 
 def test_an_unregistered_or_unset_treasury_share_burns() -> None:

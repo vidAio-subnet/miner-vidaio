@@ -50,6 +50,11 @@ def _optional_unit(name: str, value: float | None) -> None:
 #: Upper bound on paid places per competition (the per-rank splits below).
 MAX_PODIUM_PLACES = 5
 
+#: Upper bound on the hotkeys one window can pay. More than ``MAX_PODIUM_PLACES`` only
+#: happens when a tie runs past the last paid place and the anchored rules share it
+#: (``share_tied_places``); a subnet has at most 256 uids.
+MAX_PAID_HOTKEYS = 256
+
 
 def _validate_split(name: str, value: tuple[float, ...] | None) -> tuple[float, ...] | None:
     if value is None:
@@ -93,6 +98,11 @@ class CompetitionRules:
     ones in proportion, and ``no_qualifier_closes_window`` makes a result with no
     qualifying contender close the running window (burn until the next result)
     instead of leaving it untouched.
+
+    ``share_tied_places`` pays contenders with exactly the same score the same share:
+    the shares of the places they hold together, added up and divided equally (a tie
+    that runs past the last paid place includes everybody in it). Absent = every place
+    pays its own share and an exact tie follows the hotkey order.
     """
 
     crown_margin: float
@@ -105,6 +115,7 @@ class CompetitionRules:
     podium_split: tuple[float, ...] | None = None
     redistribute_empty_places: bool | None = None
     no_qualifier_closes_window: bool | None = None
+    share_tied_places: bool | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -132,7 +143,11 @@ class CompetitionRules:
         _optional_unit("podium_competition_share", self.podium_competition_share)
         object.__setattr__(self, "crown_split", _validate_split("crown_split", self.crown_split))
         object.__setattr__(self, "podium_split", _validate_split("podium_split", self.podium_split))
-        for name in ("redistribute_empty_places", "no_qualifier_closes_window"):
+        for name in (
+            "redistribute_empty_places",
+            "no_qualifier_closes_window",
+            "share_tied_places",
+        ):
             value = getattr(self, name)
             if value is not None and not isinstance(value, bool):
                 raise ValueError(f"{name} must be a boolean or None")
@@ -355,9 +370,12 @@ class RewardWindowState:
             raise ValueError("reward-window ends_at must be timezone-aware")
         if self.ends_at <= self.starts_at:
             raise ValueError("reward-window ends_at must be after starts_at")
-        if not self.podium_hotkeys or len(self.podium_hotkeys) > MAX_PODIUM_PLACES:
+        # Only a window that carries its own per-hotkey shares can name more hotkeys than
+        # there are places: a shared tie past the last paid place.
+        limit = MAX_PAID_HOTKEYS if self.place_shares else MAX_PODIUM_PLACES
+        if not self.podium_hotkeys or len(self.podium_hotkeys) > limit:
             raise ValueError(
-                f"a reward window requires one to {MAX_PODIUM_PLACES} podium hotkeys"
+                f"a reward window requires one to {limit} podium hotkeys"
             )
         _optional_unit("competition_share", self.competition_share)
         if self.place_shares:

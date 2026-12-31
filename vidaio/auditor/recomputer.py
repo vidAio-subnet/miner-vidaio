@@ -73,6 +73,7 @@ from vidaio.scoring import (
 )
 from vidaio.scoring.backends_real import MediaToolError, NotConfiguredError
 from vidaio.scoring.dubbing_formula import DubbingRules, rules_json
+from vidaio.scoring.sealed_mix import SealedMixRules
 from vidaio.scoring.streaming import StreamingRules
 from vidaio.core.logging import get_logger, log_fields
 from vidaio.scoring_worker import (
@@ -1179,6 +1180,8 @@ class RealScoreRecomputer:
                     except ValueError as exc:
                         raise RuntimeError(f"competition manifest streaming_rules invalid: {exc}") from exc
                     params.update(rules.as_params())
+                    if manifest.get("quality_mix") is not None:
+                        params.update(cls._opened_quality_mix(manifest["quality_mix"], packet))
                 return params
             if packet_track != TRACK_UPSCALING:
                 raise RuntimeError(
@@ -1215,6 +1218,23 @@ class RealScoreRecomputer:
                 f"supported factors are {list(UPSCALE_FACTORS)}"
             )
         return {"upscale_factor": upscale_factor}
+
+    @staticmethod
+    def _opened_quality_mix(anchored: object, packet: dict) -> dict[str, float | int | str]:
+        """The sealed quality mix, opened. The seed is read from the score packet, the only
+        place it is published, and is worth nothing there by itself: it counts only when
+        its sha256 is the commitment the manifest anchored before enrollment."""
+        try:
+            rules = SealedMixRules.model_validate(anchored)
+        except ValueError as exc:
+            raise RuntimeError(f"competition manifest quality_mix invalid: {exc}") from exc
+        metrics = packet.get("metrics")
+        seed = metrics.get("quality_seed") if isinstance(metrics, dict) else None
+        if not isinstance(seed, str) or not rules.opens_with(seed):
+            raise RuntimeError(
+                "the score packet does not open the sealed quality mix its manifest anchored"
+            )
+        return rules.as_params(seed)
 
     @staticmethod
     def _write(path: Path, data: bytes) -> Path:

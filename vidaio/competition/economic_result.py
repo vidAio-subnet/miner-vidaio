@@ -606,6 +606,7 @@ def _competition_rules(competition: CompetitionInput) -> CompetitionRules | None
             podium_split=getattr(committed, "podium_split", None),
             redistribute_empty_places=getattr(committed, "redistribute_empty_places", None),
             no_qualifier_closes_window=getattr(committed, "no_qualifier_closes_window", None),
+            share_tied_places=getattr(committed, "share_tied_places", None),
         )
     except ValueError as exc:
         raise CompetitionEconomicResultError(

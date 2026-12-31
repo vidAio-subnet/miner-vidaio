@@ -484,3 +484,31 @@ def test_streaming_rules_come_from_the_anchored_compression_manifest() -> None:
         RealScoreRecomputer._reconstruct_params(
             bundle, artifacts(compression_scoring="streaming", streaming_rules={"bits_per_pixel": 0}), packet
         )
+
+
+def test_a_sealed_quality_mix_is_opened_from_the_packet_against_the_anchored_hash() -> None:
+    from vidaio.audit import LifecycleStage
+    from vidaio.scoring.sealed_mix import seed_commitment
+
+    seed, other = "ab" * 32, "cd" * 32
+    rules = {"bits_per_pixel": 0.05, "max_keyframe_interval_seconds": 2.0, "peak_ratio": 1.5,
+             "peak_window_seconds": 2.0}
+    mix = {"formula": "sealed-mix/1", "seed_commitment": seed_commitment(seed)}
+    bundle = SimpleNamespace(stage=LifecycleStage.PRE_REVEAL, competition_item=None)
+    artifacts = {
+        ArtifactKind.MANIFEST: json.dumps({
+            "track": "compression", "vmaf_threshold": 90.0, "compression_scoring": "streaming",
+            "streaming_rules": rules, "quality_mix": mix,
+        }).encode(),
+    }
+
+    def params(metrics):
+        return RealScoreRecomputer._reconstruct_params(
+            bundle, artifacts, {"track": "compression", "metrics": metrics})
+
+    opened = params({"quality_seed": seed})
+    assert opened["quality_seed"] == seed and opened["quality_mix"] == "sealed-mix/1"
+    # a recipe the authority would like better is not the anchored one
+    for metrics in ({"quality_seed": other}, {}, None):
+        with pytest.raises(RuntimeError, match="does not open"):
+            params(metrics)

@@ -31,6 +31,7 @@ from vidaio.competition.config import CompetitionConfig
 from vidaio.competition.listening import MIN_LISTENERS_FLOOR, draw_instant
 from vidaio.scoring.dubbing_formula import AUDIT_MAX_FLIPS_CEILING, DubbingRules, audit_tolerances
 from vidaio.scoring.dubbing_item import WHISPER_LANGUAGES
+from vidaio.scoring.sealed_mix import SealedMixRules
 from vidaio.scoring.streaming import StreamingRules
 from vidaio.scoring.upscaling_faithful_formula import UPSCALING_FAITHFUL_FACTORS
 from vidaio.scoring.upscaling_generative_formula import UPSCALING_GENERATIVE_FACTORS
@@ -139,6 +140,10 @@ class ResultRules(BaseModel):
     #: A result with no qualifying contender closes the running window (burn until
     #: the next result) instead of leaving the previous window untouched.
     no_qualifier_closes_window: bool | None = None
+    #: Contenders with exactly the same score are paid the same: the shares of the places
+    #: they hold together, divided equally. Absent = each place pays its own share and an
+    #: exact tie follows the hotkey order.
+    share_tied_places: bool | None = None
     # ---- speed term (frame interpolation, faithful upscaling): a contender's score is
     # its mean item quality times ``1 - speed_weight + speed_weight * speed_score``,
     # where ``speed_score = clamp(log(speed_slow_spf / spf) / log(speed_slow_spf /
@@ -413,6 +418,11 @@ class CompetitionManifest(BaseModel):
     #: classic compression formula; both fields are omitted from the canonical JSON then.
     compression_scoring: Literal["streaming"] | None = None
     streaming_rules: StreamingRules | None = None
+    #: Streaming compression only: score by the sealed quality mix (vidaio/scoring/sealed_mix.py)
+    #: instead of VMAF alone. It names the public formula and the sha256 of the seed the exact
+    #: recipe is derived from; the seed itself is opened with the scores. Absent = VMAF alone,
+    #: and omitted from the canonical JSON then.
+    quality_mix: SealedMixRules | None = None
     #: Ordered by ``item_index``.  Each digest commits the high-resolution reference,
     #: low-resolution miner input, and factor via ``evaluation_item_commitment``.
     #: The list itself is inside the canonical manifest digest anchored before
@@ -509,6 +519,8 @@ class CompetitionManifest(BaseModel):
             raise ValueError("compression_scoring is valid only for the compression track")
         if (self.compression_scoring == "streaming") != (self.streaming_rules is not None):
             raise ValueError("streaming_rules is set exactly when compression_scoring is \"streaming\"")
+        if self.quality_mix is not None and self.compression_scoring != "streaming":
+            raise ValueError("quality_mix is valid only for streaming compression")
         if self.upscaling_scoring == "faithful" and any(
             factor not in UPSCALING_FAITHFUL_FACTORS for factor in self.allowed_upscale_factors or ()
         ):
@@ -607,6 +619,7 @@ class CompetitionManifest(BaseModel):
             "upscaling_scoring",
             "compression_scoring",
             "streaming_rules",
+            "quality_mix",
             "dubbing",
         ):
             if payload[field] is None:

@@ -95,3 +95,32 @@ def test_unpinned_downloads_block_only_commercial_competitions(tmp_path: Path) -
     (tmp_path / "LICENSES.md").write_text("| component | source | licence |\n")
     assert precheck.main([str(tmp_path)]) == 0
     assert precheck.main([str(tmp_path), "--commercial"]) == 1
+
+
+def test_a_build_that_needs_an_account_is_reported_without_the_secret() -> None:
+    commit, secret = "a" * 40, "hf_" + "Ab1" * 11
+    base = f"FROM python@sha256:{DIGEST}\n"
+    download = f"hf download org/model --revision {commit} --local-dir /w"
+    for line in (
+        f"RUN HF_TOKEN={secret} {download}",
+        f"ENV HF_TOKEN={secret}",
+        f"RUN {download} --token {secret}",
+        f"RUN hf auth login --token {secret}",
+        "ARG GITHUB_TOKEN",
+        f'RUN curl -H "Authorization: Bearer {secret}" -o /w/m https://example.com/m'
+        f' && echo "{DIGEST}  /w/m" | sha256sum -c -',
+        f'RUN wget -O /w/m https://me:{secret}@example.com/m && echo "{DIGEST}  /w/m" | sha256sum -c -',
+        f"RUN wget -O /w/m https://me:{secret}@example.com/m",
+        f"RUN pip install git+https://{secret}@github.com/x/y.git",
+        f"RUN python -c \"from huggingface_hub import hf_hub_download as d; d('o/m', 'f', token='{secret}')\"",
+    ):
+        problems, _ = precheck.check_downloads(base + line + "\n")
+        assert any("open to anyone" in p for p in problems), line
+        assert not any(secret in p for p in problems), line
+    # ordinary public builds stay clean
+    public = (
+        base + f"RUN {download}\n"
+        "ENV HF_HUB_DISABLE_IMPLICIT_TOKEN=1 TOKENIZERS_PARALLELISM=false\n"
+        f"RUN pip install tokenizers==0.21.0 git+https://github.com/x/y.git@{commit}\n"
+    )
+    assert precheck.check_downloads(public) == ([], [])

@@ -9,6 +9,7 @@ honest). Digest verification still reads the real files on disk.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import hashlib
 import socket
 import time
@@ -932,6 +933,72 @@ async def test_streaming_needs_its_backend_and_valid_rules(world: FakeWorld) -> 
     async with _client(world, backends=_streaming_backends(world, FakeStreamingBackend())) as client:
         resp = await client.post("/score", json=body)
     assert resp.status_code == 422 and resp.json()["detail"]["error"] == "streaming_rules_invalid"
+
+
+class FakeSealedMixBackend:
+    """Every asked measure at one place between its public anchors (no media)."""
+
+    def __init__(self, place: float = 0.5) -> None:
+        self.place = place
+        self.calls: list[tuple[str, str, list[str]]] = []
+
+    def version(self) -> str:
+        return "fake-sealed-mix/1"
+
+    def measure(self, reference, candidate, *, mix):
+        from vidaio.scoring.sealed_mix import MEASURES
+
+        measures = mix.shares
+        self.calls.append((RoleKeyedBackend.role(reference), RoleKeyedBackend.role(candidate), list(measures)))
+        specs = {m.name: m for m in MEASURES}
+        return {n: [specs[n].zero + self.place * (specs[n].full - specs[n].zero)] * 60 for n in measures}
+
+
+async def test_a_sealed_quality_mix_scores_by_its_recipe_and_opens_it(world: FakeWorld) -> None:
+    from vidaio.scoring.sealed_mix import derive_mix
+
+    seed = "ab" * 32
+    body = _streaming_body(world)
+    body["params"].update({"quality_mix": "sealed-mix/1", "quality_seed": seed})
+    sealed = FakeSealedMixBackend(place=0.4)
+    backends = dataclasses.replace(_streaming_backends(world, FakeStreamingBackend()), sealed_mix=sealed)
+    async with _client(world, backends=backends) as client:
+        resp = await client.post("/score", json=body)
+    assert resp.status_code == 200, resp.text
+    item = ItemScore.from_json(resp.json()["item_score_json"])
+    mix = derive_mix(seed)
+    assert item.gate_passed and item.breakdown.kind == "streaming_sealed"
+    assert item.score == pytest.approx(0.4)
+    assert item.breakdown.mix == mix and item.metrics["quality_seed"] == seed
+    # exactly the measures of the recipe are read, against the reference
+    assert sealed.calls == [("reference", "output", list(mix.shares))]
+    assert {f"mix_{name}" for name in mix.shares} <= set(item.metrics)
+
+    # a broken delivery rule still zeroes the clip, and the packet still opens the recipe
+    late = dataclasses.replace(_streaming_backends(world, FakeStreamingBackend(avg=1200.0)), sealed_mix=sealed)
+    async with _client(world, backends=late) as client:
+        resp = await client.post("/score", json=body)
+    item = ItemScore.from_json(resp.json()["item_score_json"])
+    assert item.score == 0.0 and item.breakdown is None and item.metrics["quality_seed"] == seed
+    assert len(sealed.calls) == 1
+
+
+async def test_a_sealed_quality_mix_is_refused_when_it_cannot_be_scored(world: FakeWorld) -> None:
+    good = {"quality_mix": "sealed-mix/1", "quality_seed": "ab" * 32}
+    ready = dataclasses.replace(
+        _streaming_backends(world, FakeStreamingBackend()), sealed_mix=FakeSealedMixBackend())
+    for params, backends, status, error in (
+        ({**good, "quality_mix": "sealed-mix/2"}, ready, 422, "quality_mix_unsupported"),
+        ({**good, "quality_seed": "nope"}, ready, 422, "quality_seed_invalid"),
+        (good, _streaming_backends(world, FakeStreamingBackend()), 501, None),
+    ):
+        body = _streaming_body(world)
+        body["params"].update(params)
+        async with _client(world, backends=backends) as client:
+            resp = await client.post("/score", json=body)
+        assert resp.status_code == status, resp.text
+        if error:
+            assert resp.json()["detail"]["error"] == error
 
 
 async def test_fake_upscaling_full_round_with_derived_start_frame(

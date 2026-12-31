@@ -38,6 +38,7 @@ from vidaio.tokenomics.state import (
     EmissionState,
     MinerSnapshot,
     RewardWindowState,
+    MAX_PAID_HOTKEYS,
     MAX_PODIUM_PLACES,
 )
 from vidaio.tokenomics.weights import (
@@ -46,6 +47,7 @@ from vidaio.tokenomics.weights import (
     ensure_locked_levers,
     emission_profile,
     EMISSION_PROFILES,
+    TWO_WEEK_PROFILES,
 )
 
 __all__ = [
@@ -73,6 +75,7 @@ __all__ = [
     "PayoutPolicy",
     "effective_payout_policy",
     "place_shares",
+    "MAX_PAID_HOTKEYS",
     "MAX_PODIUM_PLACES",
     "contender_margin",
     "qualifies_for_crown",
@@ -92,4 +95,5 @@ __all__ = [
     "ensure_locked_levers",
     "emission_profile",
     "EMISSION_PROFILES",
+    "TWO_WEEK_PROFILES",
 ]

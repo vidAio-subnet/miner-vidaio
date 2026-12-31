@@ -215,8 +215,9 @@ def events_of(orch, competition_id: str, event_type: str) -> list[sqlite3.Row]:
 
 def client_conn(db_path: Path) -> sqlite3.Connection:
     """A read connection for scoring clients: the orchestrator invokes score_item
-    from asyncio.to_thread worker threads, so the client's conn must allow
-    cross-thread use (calls are serialized — one scoring call at a time)."""
+    from asyncio.to_thread worker threads (several at once when
+    ``scoring_parallel_items`` > 1), so the client's conn must allow cross-thread
+    use; a client serializes its own use of it."""
     conn = sqlite3.connect(
         str(db_path), timeout=30, isolation_level=None, check_same_thread=False
     )

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from pathlib import Path
 
 import pytest
@@ -192,6 +193,53 @@ def test_ruled_result_finalizes_round_trips_and_audits_clean(tmp_path: Path) -> 
     assert verdicts and all(v.verdict is ItemVerdictKind.PASS for v in verdicts), [
         (v.verdict, v.code, v.detail) for v in verdicts
     ]
+
+
+def test_shared_tie_is_paid_equally_and_audits_clean(tmp_path: Path, monkeypatch) -> None:
+    """Two entries with different files and exactly the same score, on an anchored
+    ``share_tied_places`` rule: authority and auditor derive the same equal shares, which
+    are not the ones hotkey order would pay."""
+    import integration_support as support
+    from vidaio.auditor.report import ItemVerdictKind
+    from vidaio.epoch import EpochLog
+    from vidaio.tokenomics.weights import build_weight_vector
+
+    other = support.GOOD_DATA[:-1] + bytes([support.GOOD_DATA[-1] ^ 1])
+    monkeypatch.setattr(support, "BAD_DATA", other)
+    monkeypatch.setitem(support.VMAF, "bad", support.VMAF["good"])
+    monkeypatch.setattr(
+        support, "RESPONSES",
+        [(hk, other if hk == "hk-b" else data, at) for hk, data, at in support.RESPONSES],
+    )
+    rules = {"crown_margin": 0.05, "crown_split": [0.9, 0.1], "share_tied_places": True}
+    world, evidence, log, auditor = _finalized_log(tmp_path, rules)
+    first, second = log.competition_result.contenders
+    assert first.score == second.score > 0.5
+    window = log.reward_window_state
+    assert (window.podium_hotkeys, window.place_shares) == (("hk-a", "hk-b"), (0.5, 0.5))
+    paid = {m.hotkey: log.weight_shares[m.uid] for m in log.miners}
+    assert paid["hk-a"] == paid["hk-b"] == pytest.approx(0.5)
+    reparsed = EpochLog.from_json(log.to_json())
+    assert reparsed.to_json() == log.to_json() and reparsed.reward_window_state == window
+    derived, audited, verdicts = auditor._competition_verdicts(reparsed, world.store, None, True)
+    assert derived == evidence.result
+    assert verdicts and all(v.verdict is ItemVerdictKind.PASS for v in verdicts), [
+        (v.verdict, v.code, v.detail) for v in verdicts
+    ]
+    # what an auditor folds from the committed result is the same window and vector
+    folded = resolve_reward_window(CONFIG, RewardWindowState(), derived)
+    assert folded == window
+    assert build_weight_vector(
+        CONFIG, log.miners, burn_uid=94, reward_state=folded, now=COMPLETED_AT
+    ) == pytest.approx(dict(log.weight_shares))
+    # the same result without the rule pays 90 / 10
+    plain = resolve_reward_window(
+        CONFIG, RewardWindowState(),
+        dataclasses.replace(
+            derived, rules=dataclasses.replace(derived.rules, share_tied_places=None)
+        ),
+    )
+    assert plain.place_shares == (0.9, 0.1) and plain != window
 
 
 def test_auditor_rejects_rules_that_differ_from_the_anchored_manifest(

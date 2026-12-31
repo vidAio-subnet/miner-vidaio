@@ -1,7 +1,9 @@
-"""Tokenomics v4: a gap epoch that pays the licensing treasury audits CLEAN, and only the
+"""Tokenomics v4 and v5: a gap epoch that pays the licensing treasury audits CLEAN, and only the
 treasury the auditor itself is configured with can be paid that way."""
 
 from __future__ import annotations
+
+import pytest
 
 from vidaio.audit.store import LocalFsStore
 from vidaio.auditor import AuditorConfig, AuditStatus, InMemoryBundleSource, SamplePolicy
@@ -16,8 +18,10 @@ NO_SAMPLE = SamplePolicy(sample_rate=0.0, min_samples=0)
 TREASURY = "hk-treasury"
 
 
-def _v4(treasury: str | None = TREASURY) -> TokenomicsConfig:
-    return TokenomicsConfig(**EMISSION_PROFILES["v4"], treasury_hotkey=treasury, result_window_hours=336.0)
+def _v4(treasury: str | None = TREASURY, profile: str = "v4") -> TokenomicsConfig:
+    return TokenomicsConfig(
+        **EMISSION_PROFILES[profile], treasury_hotkey=treasury, result_window_hours=336.0
+    )
 
 
 def _gap_log(config: TokenomicsConfig):
@@ -39,16 +43,24 @@ def _audit(log, config: TokenomicsConfig, tmp_path):
     return auditor.audit_epoch(log, LocalFsStore(tmp_path / "s"), NO_SAMPLE, None, NOW)
 
 
-def test_a_gap_epoch_paying_the_treasury_audits_clean(tmp_path) -> None:
-    config = _v4()
+@pytest.mark.parametrize(
+    ("profile", "treasury", "burned"), (("v4", 0.5, 0.5), ("v5", 0.005, 0.995))
+)
+def test_a_gap_epoch_paying_the_treasury_audits_clean(tmp_path, profile, treasury, burned) -> None:
+    config = _v4(profile=profile)
     log = _gap_log(config)
-    assert log.weight_shares == {7: 0.5, BURN_UID: 0.5}
+    assert log.weight_shares == {7: treasury, BURN_UID: burned}
     report = _audit(log, config, tmp_path)
     assert report.overall is AuditStatus.CLEAN, [
         (v.source, v.code, v.detail)
         for v in (*report.earning_verdicts, *report.item_verdicts)
         if v.verdict.value != "PASS"
     ]
+
+
+def test_a_v4_gap_split_is_disputed_by_a_v5_auditor(tmp_path) -> None:
+    report = _audit(_gap_log(_v4()), _v4(profile="v5"), tmp_path)
+    assert report.overall is AuditStatus.DISPUTED
 
 
 def test_only_the_auditors_own_treasury_can_be_paid(tmp_path) -> None:

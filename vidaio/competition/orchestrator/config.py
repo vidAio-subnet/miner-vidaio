@@ -10,9 +10,10 @@ halts, spec §14 failure-recovery row).
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Literal
+from urllib.parse import urlsplit
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 
 from vidaio.chain.anchor_receipt import (
     DEFAULT_ANCHOR_RECEIPT_POLL_SECONDS,
@@ -27,8 +28,48 @@ class GitHostCredential(BaseModel):
     token: SecretStr
 
 
+def _refuse_credentials(url: str, setting: str) -> None:
+    """A user name or password in a worker URL would end up in logs, halt reasons and
+    minted zero packets (the HTTP client quotes the URL in its errors)."""
+    try:
+        parts = urlsplit(url.strip())
+        has_credentials = parts.username is not None or parts.password is not None
+    except ValueError as exc:
+        raise ValueError(f"{setting} is not a URL") from exc
+    if has_credentials or "@" in parts.netloc:
+        raise ValueError(
+            f"{setting}: credentials in the URL (user:password@host) are not "
+            "supported; the scoring worker is reached without them"
+        )
+
+
+def _worker_url_key(url: str) -> tuple:
+    """What makes two worker URLs the same worker: scheme and host without case, the
+    port (the scheme's default when none is given) and the path without a trailing
+    slash. Also refuses what is not an http(s) URL with a host."""
+    _refuse_credentials(url, "scoring_worker_urls")
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError as exc:
+        raise ValueError(f"scoring_worker_urls: not a URL ({exc})") from exc
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https") or not parts.hostname:
+        raise ValueError(
+            "scoring_worker_urls: every entry must be an http:// or https:// URL "
+            "with a host"
+        )
+    if parts.query or parts.fragment:
+        raise ValueError("scoring_worker_urls: a worker URL has no query or fragment")
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return (scheme, parts.hostname.lower(), port, parts.path.rstrip("/"))
+
+
 class OrchestratorConfig(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    # A refused value is not echoed in the error: it may be the very thing refused
+    # (a worker URL with a password, a token). The error names the setting.
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     #: Main loop cadence: engine.tick + the running competition's phase work.
     tick_seconds: float = Field(default=5.0, gt=0)
@@ -83,6 +124,15 @@ class OrchestratorConfig(BaseModel):
     #: keep 1 on a self-hosted GPU host (remote_docker) so contenders never share a
     #: device. Process configuration, never anchored: it may change mid-competition.
     evaluation_parallel_batches: int = Field(default=1, ge=1, le=32)
+    #: Scoring requests sent to the scoring worker at once (SCORING stage). The rows
+    #: are still recorded one at a time, in the same order as with 1, so the result
+    #: does not depend on it. Keep it at or below the worker's `max_concurrent` (the
+    #: worker's own configuration; the stack only warns from its copy of it). It is
+    #: also held to the default thread pool less two threads, min(32, CPUs + 4) - 2.
+    #: Above 1, nothing more is recorded once the stage sees a halt or pause:
+    #: requests already sent are dropped and scored again on re-entry. Process
+    #: configuration, never anchored: it may change mid-competition.
+    scoring_parallel_items: int = Field(default=1, ge=1, le=32)
 
     # ---- contender execution / repository composition -------------------------
     #: The model default remains dependency-free for unit tests and report-mode
@@ -265,6 +315,58 @@ class OrchestratorConfig(BaseModel):
     #: Trusted remote scoring worker (spec §05: whoever controls this endpoint
     #: controls the numbers — must be validator-operated).
     scoring_worker_url: str = "http://127.0.0.1:8201"
+    #: A POOL of scoring workers: several processes of the same image and the same
+    #: `scoring_worker` settings (hence one scorer identity), each with its OWN
+    #: `scoring_worker.work_dir`, all reading the orchestrator's input and output
+    #: pools at the same paths. Empty (the default) = the one `scoring_worker_url`
+    #: above, exactly as before. When set it replaces that setting. An item always
+    #: goes to the same worker (item index modulo the number of workers). Every
+    #: worker must pass the checks the single worker passes and all must state the
+    #: same identity, backend map and dubbing runtime; a difference halts. From the
+    #: environment: a YAML list,
+    #: VIDAIO__ORCHESTRATOR__SCORING_WORKER_URLS='["http://w1:8201","http://w2:8201"]'.
+    #: Process configuration, never anchored: it may change mid-competition.
+    scoring_worker_urls: list[str] = Field(default_factory=list)
+    #: Requests one worker of the pool is sent at once (a dubbing worker measures one
+    #: item at a time, so 1). Used only with `scoring_worker_urls`. The stage then
+    #: keeps at most min(scoring_parallel_items, 2 x workers x slots) requests out:
+    #: a worker never has more than its slots, the rest wait for their own worker,
+    #: so that no worker idles while the stage waits. Set scoring_parallel_items to
+    #: 2 x workers x slots. Process
+    #: configuration, never anchored: it may change mid-competition.
+    scoring_worker_slots: int = Field(default=1, ge=1, le=32)
+
+    @field_validator("scoring_worker_url")
+    @classmethod
+    def _worker_url(cls, value: str) -> str:
+        if value.strip():
+            _refuse_credentials(value, "scoring_worker_url")
+        return value
+
+    @field_validator("scoring_worker_urls", mode="before")
+    @classmethod
+    def _worker_urls(cls, value: Any) -> Any:
+        if value is None:
+            return []
+        if isinstance(value, str):  # "a,b" is accepted as well as a YAML list
+            value = [part for part in value.split(",")]
+        if not isinstance(value, (list, tuple)):
+            raise ValueError("scoring_worker_urls must be a list of URLs")
+        urls = [str(url).strip().rstrip("/") for url in value]
+        if any(not url for url in urls):
+            raise ValueError(
+                "scoring_worker_urls holds an empty URL (a trailing comma?)"
+            )
+        seen: dict[tuple, str] = {}
+        for url in urls:
+            key = _worker_url_key(url)
+            if key in seen:
+                raise ValueError(
+                    f"scoring_worker_urls names the same worker twice: {seen[key]!r} "
+                    f"and {url!r}"
+                )
+            seen[key] = url
+        return urls
 
     #: Working tree: <work_dir>/inputs (sealed input pool, files named by sha256),
     #: <work_dir>/outputs (collected output pool, same naming), <work_dir>/scratch
